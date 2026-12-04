@@ -31,6 +31,7 @@ CACHE = os.path.join(kv.data_dir(HERE), "reviews")
 VERSION = 6                       # bump to re-analyse cached games after changing the rules
 NODES = {"quick": int(os.environ.get("REVIEW_NODES") or 300_000), "deep": 1_500_000}
 CHECK_NODES = 400_000
+SAC_NODES = int(os.environ.get("SAC_NODES") or 1_200_000)   # second look at a sacrifice the quick search doubted
 MATE = mine.MATE
 K_ACPL = 0.0125                    # steepness of the ACPL -> rating curve
 CLIP = 1000                        # centipawn loss is counted with evals clipped to +-10 pawns
@@ -226,6 +227,46 @@ def quality(is_best, loss, cp_best, cp_after):
     return "good"
 
 
+BRILL_V = 3   # version of the brilliant rule; stored reviews are relabelled once when it changes
+
+
+def is_brilliant(p):
+    """Like chess.com: a sound piece sacrifice (2+ points left to be taken although a safer move existed) that is the best
+    move or close to it (at most 2% win chance below), played when you weren't already completely winning (under 90%),
+    and you are not worse off after it (40%+)."""
+    return bool(p.get("sac")) and p["loss"] <= 2 and p["wp_best"] < 90 and p["wp_after"] >= 40
+
+
+def relabel_brilliants(r):
+    """Apply the current brilliant rule to a stored review (sacrifices are found from the board alone, no engine)."""
+    changed = False
+    for k, m in enumerate(r["moves"]):
+        if m["label"] == "brilliant" and any(o["label"] == "brilliant" for o in r["moves"][max(0, k - 8):k] if o["color"] == m["color"]):
+            m["label"], changed = quality(m["is_best"], m["loss"], m["cp_best"], m["cp_after"]), True
+            continue
+        if any(o["label"] == "brilliant" for o in r["moves"][max(0, k - 8):k] if o["color"] == m["color"]):
+            continue
+        if m["label"] in ("book", "miss") or m["loss"] > 2 or m["wp_best"] >= 90 or m["wp_after"] < 40:
+            if m["label"] == "brilliant" and m["loss"] > 2:
+                m["label"], changed = quality(m["is_best"], m["loss"], m["cp_best"], m["cp_after"]), True
+            continue
+        b = chess.Board(m["fen"])
+        mv = chess.Move.from_uci(m["uci"])
+        sac = b.piece_type_at(mv.from_square) != chess.KING and bool(mine.is_sacrifice(b, mv))
+        if sac and m["label"] != "brilliant":
+            m["label"], changed = "brilliant", True
+        elif not sac and m["label"] == "brilliant":
+            m["label"], changed = quality(m["is_best"], m["loss"], m["cp_best"], m["cp_after"]), True
+    if changed:
+        for side, col in (("you", r["you"]), ("opp", "b" if r["you"] == "w" else "w")):
+            mine_ = [m for m in r["moves"] if m["color"] == col]
+            c = Counter(m["label"] for m in mine_)
+            r["stats"][side]["counts"] = {k: c.get(k, 0) for k in LABELS}
+        r["stats"]["moments"] = key_moments([m for m in r["moves"] if m["color"] == r["you"]])
+    r["brill"] = BRILL_V
+    return changed
+
+
 def classify(i, p, prev, book_plies, legal):
     """p is this ply's record; prev is the opponent's previous ply (or None)."""
     if i < book_plies:
@@ -235,9 +276,9 @@ def classify(i, p, prev, book_plies, legal):
         if not (loss > 20 and p["wp_after"] < 30):
             return "miss"
     q = quality(p["is_best"], loss, p["cp_best"], p["cp_after"])
+    if is_brilliant(p) and not p.get("after_brilliant"):
+        return "brilliant"
     if q == "best":
-        if p.get("sac") and loss <= 2 and p["wp_best"] < 90 and p["wp_after"] >= 45:
-            return "brilliant"
         if p["is_best"] and legal > 1 and p["gap"] >= 15 and p["wp_best"] < 92 and not p["recapture"]:
             return "great"
     return q
@@ -348,6 +389,7 @@ def analyse_game(summary, depth="quick", progress=None, deadline=None, done=None
     book = summary.get("book_plies", 0)
     out, prev_by_color, last_clock = [], {}, {chess.WHITE: base, chess.BLACK: base}
     endgame = False
+    deep_checks = 0
     for i, p in enumerate(plies):
         b, m = p["board"], p["move"]
         lines = evals[i] or []
@@ -386,10 +428,26 @@ def analyse_game(summary, depth="quick", progress=None, deadline=None, done=None
         }
         if m == best_m:
             rec["loss"], rec["cpl"] = 0.0, 0
-        if rec["loss"] <= 2 and wp_best < 90:
+        if rec["loss"] <= 15 and wp_best < 90 and b.piece_type_at(m.from_square) != chess.KING and i >= book:
             rec["sac"] = bool(mine.is_sacrifice(b, m))
+            if rec["sac"] and rec["loss"] > 2 and deep_checks < 3:
+                # A sacrifice needs depth to see: the quick search often thinks it a little worse than it is.
+                # Look again ~4x deeper (a few per game at most) before calling it a slip.
+                deep_checks += 1
+                try:
+                    bc = ENGINE.lines(b, SAC_NODES, multipv=1)[0][1]
+                    ac = MATE if a.is_checkmate() else (0 if a.is_game_over() else -ENGINE.lines(a, SAC_NODES, multipv=1)[0][1])
+                    l2 = round(max(0.0, win_pct(bc) - win_pct(ac)), 1)
+                    if l2 < rec["loss"]:
+                        rec.update(cp_best=bc, cp_after=ac, white_cp=ac if b.turn else -ac, wp_best=round(win_pct(bc), 1),
+                                   wp_after=round(win_pct(ac), 1), loss=l2, cpl=max(0, clip(bc) - clip(ac)))
+                except Exception:
+                    pass
         legal = b.legal_moves.count()
+        # one brilliant per combination: the follow-up moves of a sacrifice that already got it are great or best
+        rec["after_brilliant"] = any(o["label"] == "brilliant" for o in out[-8:] if o["color"] == rec["color"])
         rec["label"] = classify(i, rec, prev, book, legal)
+        rec.pop("after_brilliant", None)
         rec.pop("sac", None)
         rec["acc"] = round(100.0 if rec["label"] == "book" else move_accuracy(rec["loss"]), 1)
         # clocks
@@ -490,10 +548,21 @@ def path_for(user, gid):
     return os.path.join(CACHE, chesscom.clean_user(user), f"{gid}.json")
 
 
+def _upgrade(user, gid, r):
+    """Bring a stored review up to the current rules that need no engine (once; saved back)."""
+    if r.get("brill") != BRILL_V and r.get("moves") and r.get("stats"):
+        relabel_brilliants(r)
+        try:
+            store(user, gid, r)
+        except Exception:
+            pass
+    return refresh_ratings(r)
+
+
 def load(user, gid):
     if kv.enabled():
         r = kv.get_json(f"review:{chesscom.clean_user(user)}:{gid}")
-        return refresh_ratings(r) if r and r.get("version") == VERSION else None
+        return _upgrade(user, gid, r) if r and r.get("version") == VERSION else None
     p = path_for(user, gid)
     for attempt in range(3):
         if not os.path.exists(p):
@@ -501,9 +570,10 @@ def load(user, gid):
         try:
             with open(p, encoding="utf-8") as f:
                 r = json.load(f)
-            return refresh_ratings(r) if r.get("version") == VERSION else None
         except (OSError, ValueError):   # caught mid-save on Windows: try again in a moment
             time.sleep(0.1)
+            continue
+        return _upgrade(user, gid, r) if r.get("version") == VERSION else None
     return None
 
 
