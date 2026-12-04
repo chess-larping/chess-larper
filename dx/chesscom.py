@@ -48,14 +48,14 @@ def clean_user(user):
     return user
 
 
-def month_games(user, url):
-    """One monthly archive, from the cache when it can be."""
+def month_games(user, url, fresh=False):
+    """One monthly archive, from the cache when it can be (fresh: ask chess.com again)."""
     ym = "-".join(url.rstrip("/").split("/")[-2:])
     folder = os.path.join(CACHE, user)
     os.makedirs(folder, exist_ok=True)
     path = os.path.join(folder, ym + ".json")
     current = ym == time.strftime("%Y-%m", time.gmtime())
-    if os.path.exists(path) and (not current or time.time() - os.path.getmtime(path) < FRESH):
+    if not fresh and os.path.exists(path) and (not current or time.time() - os.path.getmtime(path) < FRESH):
         try:
             with open(path, encoding="utf-8") as f:
                 return json.load(f)
@@ -136,18 +136,19 @@ def summary(g, user):
 _archives = {}  # user -> (fetched at, monthly archive URLs)
 
 
-def recent(user, limit=60, time_class=None):
-    """The newest games first, across as many monthly archives as it takes."""
+def recent(user, limit=60, time_class=None, fresh=False):
+    """The newest games first, across as many monthly archives as it takes.
+    fresh: skip the cache for the list of months and the two newest months (the Refresh button)."""
     user = clean_user(user)
     hit = _archives.get(user)
-    if hit and time.time() - hit[0] < FRESH:
+    if hit and not fresh and time.time() - hit[0] < FRESH:
         archives = hit[1]
     else:
         archives = fetch(f"{API}/{user}/games/archives").get("archives", [])
         _archives[user] = (time.time(), archives)
     out = []
-    for url in reversed(archives):
-        for g in reversed(month_games(user, url)):
+    for k, url in enumerate(reversed(archives)):
+        for g in reversed(month_games(user, url, fresh and k < 2)):
             s = summary(g, user)
             if s and (not time_class or s["time_class"] == time_class):
                 out.append(s)

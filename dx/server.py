@@ -27,6 +27,7 @@ def options(argv=None):
     ap.add_argument("--no-model", action="store_true", default=bool(os.environ.get("DX_NO_MODEL")),
                     help="Stockfish only: the trained model is not loaded (and its legacy pages are off)")
     ap.add_argument("--no-browser", action="store_true")
+    ap.add_argument("--inline", action="store_true", help="review games the way the website does (in ~40 s requests), for testing")
     args = ap.parse_args(argv)
     args.hosted = False
     return args
@@ -203,7 +204,7 @@ def create_app(args):
     @guarded
     def games(d):
         user = chesscom.clean_user(d.get("user"))
-        gs = chesscom.recent(user, int(d.get("limit", 50)), d.get("time_class") or None)
+        gs = chesscom.recent(user, int(d.get("limit", 50)), d.get("time_class") or None, bool(d.get("fresh")))
         games_seen.setdefault(user, {}).update({g["id"]: g for g in gs})
         out = []
         for g in gs:
@@ -227,7 +228,7 @@ def create_app(args):
         picked = [known[i] for i in ids if i in known]
         if len(picked) != len(ids):
             raise ValueError("Some of those games are not in your recent chess.com games.")
-        if args.hosted:   # one game per request; the page sends the rest again
+        if args.hosted or getattr(args, "inline", False):   # one game per request; the page sends the rest again
             return deep.QUEUE.inline_run(user, picked, "deep" if d.get("deep") else "quick")
         return {"added": deep.QUEUE.add(user, picked, "deep" if d.get("deep") else "quick"), **deep.QUEUE.status()}
 

@@ -37,7 +37,25 @@ function refreshAfterAnalysis() {
     if (view.kind === "report") loadReport();
   }, 250);
 }
+const EST_LS = "dx.revSecs";
+const estRate = () => { const v = +(localStorage.getItem(EST_LS) || 0); return v > 0.05 && v < 20 ? v : 0.75; };
+const movesOf = id => { const g = (G.games || []).find(x => x.id === id) || (G.look || []).find(x => x.id === id); return Math.max(10, (g && g.moves) || 40); };
+function estLearn(secs, moves) {
+  const r = secs / Math.max(10, moves), old = estRate();
+  try { localStorage.setItem(EST_LS, String(Math.round(1000 * (old * 0.6 + r * 0.4)) / 1000)); } catch (e) {}
+}
+function batchHtml() {
+  const B = G.batch, now = Date.now();
+  const k = B.deep ? 5 : 1, per = B.moves * estRate() * k, spent = (now - B.t0) / 1000;
+  const frac = Math.min(Math.max(B.base, 0.97), B.base + spent / Math.max(1, per));
+  const w = Math.round(100 * (B.done + frac) / B.n);
+  const leftS = Math.max(1, Math.round((1 - frac) * per + (B.n - B.done - 1) * 40 * estRate() * k));
+  return `<div class="card"><div class="row"><b>Stockfish is reviewing ${B.n > 1 ? `game ${Math.min(B.n, B.done + 1)} of ${B.n}` : "your game"}</b>
+      <span class="small">${w}% · about ${leftS >= 90 ? `${Math.round(leftS / 60)} min` : `${leftS} s`} left${B.deep ? " (deep)" : ""}</span></div>
+    <div class="progress" role="progressbar" aria-valuenow="${w}" aria-valuemin="0" aria-valuemax="100"><i style="width:${w}%;transition:width .5s linear"></i></div></div>`;
+}
 function progressHtml() {
+  if (G.batch) return batchHtml();
   const s = G.status;
   if (!s || (!s.current && !s.queued.length)) return "";
   const c = s.current;
@@ -46,27 +64,50 @@ function progressHtml() {
   return `<div class="card"><div class="row"><b>Stockfish is reviewing your games</b><span class="small">${n} left${c && c.total > 1 ? ` · this one ${c.done}/${c.total} positions${c.depth === "deep" ? " (deep)" : ""}` : ""}</span></div>
     <div class="progress" role="progressbar" aria-valuenow="${w}" aria-valuemin="0" aria-valuemax="100"><i style="width:${w}%"></i></div></div>`;
 }
-function paintProgress() { const el = $("anaProg"); if (el) el.innerHTML = progressHtml(); }
+function paintProgress() {
+  const el = $("anaProg");
+  if (!el) return;
+  const bar = el.querySelector(".progress i"), html = progressHtml();
+  if (bar && G.batch && el.querySelector(".card")) {
+    const tmp = document.createElement("div"); tmp.innerHTML = html;
+    bar.style.width = tmp.querySelector(".progress i").style.width;
+    el.querySelector(".row").innerHTML = tmp.querySelector(".row").innerHTML;
+  } else el.innerHTML = html;
+}
 async function analyse(ids, deep) {
   if (!ids.length) return;
   try {
+    const n = ids.length;
+    G.batch = { n, done: 0, id: ids[0], base: 0, t0: Date.now(), moves: movesOf(ids[0]), deep: !!deep };
+    clearInterval(G.batchTick);
+    G.batchTick = setInterval(paintProgress, 500);
+    G.status = { current: { id: ids[0], done: 0, total: 1 }, queued: ids.slice(1), errors: {} };
+    if (view.kind === "games") paintGames();
+    paintProgress();
     let s = await api("/api/analyse", { user: CC().user, ids, deep: !!deep });
     let fails = 0;
+    if (!s.inline) { clearInterval(G.batchTick); G.batch = null; }
     while (s.inline) {
-      const left = (s.current ? [s.current.id] : []).concat(s.queued);
-      G.status = { current: s.current || (left.length ? { id: left[0], done: 0, total: 1, depth: deep ? "deep" : "quick" } : null),
+      const left = (s.current ? [s.current.id] : []).concat(s.queued), B = G.batch;
+      G.status = { current: s.current || (left.length ? { id: left[0], done: 0, total: 1 } : null),
                    queued: s.current ? s.queued : s.queued.slice(1), errors: s.errors };
-      paintProgress();
+      const was = (B.done < n - left.length ? (1 - B.base) * B.moves : 0)
+        + ids.slice(B.done + 1, n - left.length).reduce((t, id) => t + movesOf(id), 0);
+      const kf = s.current && s.current.total ? s.current.done / s.current.total : 0;
+      const worth = (s.current && s.current.id === B.id ? (kf - B.base) * B.moves : was + kf * movesOf(left[0] || B.id));
+      if (worth > 3) estLearn((Date.now() - B.t0) / 1000 * (deep ? 0.2 : 1), worth);
       if (s.added) refreshAfterAnalysis();
+      Object.assign(B, { done: n - left.length, id: left[0], base: kf, t0: Date.now(), moves: movesOf(left[0]) });
+      paintProgress();
       if (!left.length) break;
       try { s = await api("/api/analyse", { user: CC().user, ids: left, deep: !!deep }); fails = 0; }
       catch (e) { if (++fails >= 3) throw e; await new Promise(r => setTimeout(r, 1500)); }
     }
-    if (s.inline) { G.status = { current: null, queued: [], errors: s.errors }; paintProgress(); return; }
+    if (s.inline) { clearInterval(G.batchTick); G.batch = null; G.status = { current: null, queued: [], errors: s.errors }; paintProgress(); return; }
     G.status = s;
     paintProgress();
     pollStatus();
-  } catch (e) { G.status = null; paintProgress(); alert(e.message); }
+  } catch (e) { clearInterval(G.batchTick); G.batch = null; G.status = null; paintProgress(); alert(e.message); }
 }
 function startGames() {
   wide(true);
@@ -78,6 +119,8 @@ function startGames() {
     <div class="row" style="align-items:flex-end">
       <label class="field">chess.com username<input id="ccUser" value="${esc(cc.user)}" autocomplete="off" spellcheck="false"></label>
       <button class="btn main" data-g="load">Load games</button>
+      <button class="btn" data-g="refresh" title="Look for games you finished since the list was loaded">⟳ Refresh</button>
+      <span id="refMsg" class="small" role="status"></span>
       <span class="grow"></span>
       <button class="btn" data-g="analyse-new">Review my last 20</button>
       <label class="small"><input type="checkbox" id="ccDeep" ${cc.deep ? "checked" : ""}> Deep (slower, ~5× more nodes)</label>
@@ -116,6 +159,25 @@ async function loadGames(quiet) {
   }
   if (view.kind === "games") paintGames();
 }
+async function refreshGames(btn) {
+  const cc = CC(), msg = $("refMsg");
+  if (!cc.user) return;
+  btn.disabled = true;
+  if (msg) msg.textContent = "Looking for new games…";
+  try {
+    const known = new Set((G.user === cc.user.toLowerCase() ? G.games || [] : []).map(g => g.id));
+    const d = await api("/api/games", { user: cc.user, limit: 60, fresh: true });
+    const added = known.size ? d.games.filter(g => !known.has(g.id)) : [];
+    G.games = d.games; G.ratings = d.ratings; G.user = d.user;
+    G.fresh = new Set(added.map(g => g.id));
+    if (view.kind === "games") {
+      paintGames();
+      const m = $("refMsg");
+      if (m) m.textContent = added.length ? `${added.length} new game${added.length > 1 ? "s" : ""} added.` : "No new games yet.";
+    }
+  } catch (e) { if ($("refMsg")) $("refMsg").textContent = e.message; }
+  btn.disabled = false;
+}
 function shownGames() {
   const f = CC().filter || "all";
   return (G.games || []).filter(g => f === "all" || g.time_class === f);
@@ -133,7 +195,7 @@ function paintGames() {
       : busy.has(g.id) ? `<span class="small">${G.status.current && G.status.current.id === g.id ? "analysing…" : "queued"}</span>`
       : `<button class="btn" data-g="analyse" data-id="${g.id}">Analyse</button>`;
     return `<tr class="${rv ? "click" : ""}" ${rv ? `data-row="${g.id}"` : ""}>
-      <td>${dateOf(g.end)}<div class="small">${esc(g.time_class)} ${esc(g.time_control)}</div></td>
+      <td>${G.fresh && G.fresh.has(g.id) ? `<b class="lc-best">New</b> ` : ""}${dateOf(g.end)}<div class="small">${esc(g.time_class)} ${esc(g.time_control)}</div></td>
       <td><span class="cdot ${you ? "w" : "b"}" title="You played ${you ? "White" : "Black"}"></span></td>
       <td>${esc(g.opp)} <span class="small">(${g.opp_elo})</span><div class="small">you ${g.you_elo}</div></td>
       <td><span class="res ${g.outcome}" title="${esc(g.how)}">${g.outcome === "win" ? "W" : g.outcome === "loss" ? "L" : "½"}</span></td>
@@ -178,6 +240,7 @@ function gamesClick(b) {
       .catch(e => { msg.textContent = e.message; btn.disabled = false; });
     return true;
   }
+  if (g === "refresh") { refreshGames(b); return true; }
   if (g === "load") {
     const u = ($("ccUser").value || "").trim();
     if (!u) return true;
