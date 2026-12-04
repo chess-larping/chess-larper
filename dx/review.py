@@ -59,6 +59,34 @@ def accuracy(values):
     return round((mean + harm) / 2, 1)
 
 
+def move_weights(moves):
+    """Lichess's volatility weights: each move counts by how much the win chance was swinging around it (the standard
+    deviation over a small window, 0.5 to 12). Quiet stretches, such as the forced moves of a player being mated, count
+    little; the moments where the game was decided count most."""
+    if not moves:
+        return []
+    wps = [50.0] + [win_pct(m["white_cp"]) if m.get("white_cp") is not None else 50.0 for m in moves]
+    size = max(2, min(8, len(moves) // 10))
+    wins = [wps[:size]] * (size - 2) + [wps[i:i + size] for i in range(len(wps) - size + 1)]
+    out = []
+    for w in wins[:len(moves)]:
+        mu = sum(w) / len(w)
+        out.append(max(0.5, min(12.0, math.sqrt(sum((x - mu) ** 2 for x in w) / len(w)))))
+    return out + [0.5] * (len(moves) - len(out))
+
+
+def side_accuracy(moves, color, keep=None):
+    """A side's accuracy the way Lichess works it out: the volatility-weighted mean of its moves' accuracies, averaged
+    with their harmonic mean (so one disaster counts but does not wipe out a game). keep: only moves for which it is true."""
+    ws = move_weights(moves)
+    pairs = [(m["acc"], w) for m, w in zip(moves, ws) if m["color"] == color and (keep is None or keep(m)) and m.get("acc") is not None]
+    if not pairs:
+        return None
+    weighted = sum(a * w for a, w in pairs) / sum(w for _, w in pairs)
+    harm = len(pairs) / sum(1 / max(a, 1) for a, _ in pairs)
+    return round((weighted + harm) / 2, 1)
+
+
 def est_rating(acpl):
     if acpl is None:
         return None
@@ -121,8 +149,10 @@ def refresh_ratings(r):
             continue
         mine_ = [m for m in r["moves"] if m["color"] == col]
         st["rating"] = play_rating(mine_)
+        st["accuracy"] = side_accuracy(r["moves"], col)
         for ph, v in (st.get("phases") or {}).items():
             v["rating"] = play_rating([m for m in mine_ if m["phase"] == ph], least=4)
+            v["accuracy"] = side_accuracy(r["moves"], col, lambda m, ph=ph: m["phase"] == ph)
     return r
 
 
@@ -227,7 +257,7 @@ def quality(is_best, loss, cp_best, cp_after):
     return "good"
 
 
-BRILL_V = 6   # version of the brilliant rule; stored reviews are relabelled once when it changes
+BRILL_V = 7   # version of the brilliant rule; stored reviews are relabelled once when it changes
 
 
 def is_brilliant(p):
@@ -248,6 +278,8 @@ def is_sac(b, m):
         return False
     color = b.turn
     before = mine.balance(b, color)
+    if before >= 5:
+        return False   # already a rook or more up: giving some back is cashing in, not a brilliancy (chess.com: not when already completely winning)
     after = mine.settled_after(b, m, color)
     if after > before - 1 or not offers_piece(b, m):
         return False
@@ -519,9 +551,9 @@ def side_stats(moves, color):
         pp = [m for m in pm if m["label"] != "book"]
         if pm:
             pa = round(sum(m["cpl"] for m in pp) / len(pp)) if pp else 0
-            phases[ph] = {"moves": len(pm), "accuracy": accuracy([m["acc"] for m in pm]), "acpl": pa,
+            phases[ph] = {"moves": len(pm), "accuracy": side_accuracy(moves, color, lambda m, ph=ph: m["phase"] == ph), "acpl": pa,
                           "rating": play_rating(pm, least=4)}
-    return {"accuracy": accuracy([m["acc"] for m in mine_]), "acpl": acpl, "rating": play_rating(mine_),
+    return {"accuracy": side_accuracy(moves, color), "acpl": acpl, "rating": play_rating(mine_),
             "counts": {k: counts.get(k, 0) for k in LABELS}, "phases": phases}
 
 
@@ -1205,6 +1237,41 @@ def line_story(b, moves, player):
     return [f"Captures in that line: {', '.join(caps) or 'none'}; {end}."]
 
 
+def line_walk(b, moves, player, most=6):
+    """What each move of a line does, in words, from `player`'s side: who moves what where, what it takes, whether the
+    piece is given up (left where it can be won), checks, threats on bigger pieces, castling, promotion and mate.
+    So the coach can tell the idea ("gives up the rook on f6, the pawn takes, then the queen checks on h2") without guessing."""
+    t, out = b.copy(stack=False), []
+    for m in moves[:most]:
+        if m not in t.legal_moves:
+            break
+        who = "the player" if t.turn == player else "the opponent"
+        me, pt = t.turn, t.piece_type_at(m.from_square)
+        cap = t.piece_at(m.to_square) or (chess.Piece(chess.PAWN, not t.turn) if t.is_en_passant(m) else None)
+        san = t.san(m)
+        if t.is_castling(m):
+            bits = [f"{who} castles"]
+        else:
+            bits = [f"{who}'s {_NAME[pt]} {'takes the ' + _NAME[cap.piece_type] + ' on' if cap else 'goes to'} {chess.square_name(m.to_square)}"]
+        t.push(m)
+        if m.promotion:
+            bits.append(f"and becomes a {_NAME[m.promotion]}")
+        if t.is_checkmate():
+            bits.append("checkmate")
+        else:
+            if t.is_check():
+                bits.append("with check")
+            moved = t.piece_type_at(m.to_square)
+            if moved and moved != chess.KING and _VAL.get(moved, 0) >= 3 and _hanging(t, m.to_square, me)                     and _VAL.get(moved, 0) > (_VAL.get(cap.piece_type, 0) if cap else 0):
+                bits.append(f"offering the {_NAME[moved]} (it can be taken there)")
+            hit = [s for s in t.attacks(m.to_square) if t.color_at(s) == (not me) and t.piece_type_at(s) != chess.KING
+                   and _VAL.get(t.piece_type_at(s), 0) > _VAL.get(moved, 0) and moved != chess.KING]
+            if hit:
+                bits.append("attacking the " + " and the ".join(f"{_NAME[t.piece_type_at(s)]} on {chess.square_name(s)}" for s in hit[:2]))
+        out.append(f"{san} ({', '.join(bits)})")
+    return [f"Move by move, that line goes: {'; then '.join(out)}."] if len(out) >= 2 else []
+
+
 def line_facts(items):
     """[{fen, line, player: 'w'|'b', name}] -> exact capture facts per line (so the coach can't invent who wins what)."""
     out = []
@@ -1212,7 +1279,7 @@ def line_facts(items):
         try:
             b = chess.Board(str(it.get("fen")))
             ms = moves_of(b, it.get("line"))
-            for f in line_story(b, ms, it.get("player") != "b"):
+            for f in line_walk(b, ms, it.get("player") != "b") + line_story(b, ms, it.get("player") != "b"):
                 out.append(f.replace("that line", str(it.get("name") or "that line")[:60]))
         except Exception:
             continue

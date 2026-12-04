@@ -498,33 +498,40 @@ function rvAnswer(rec) {
 function reviewFacts(v, mi) {
   const my = v.line[mi].rec, full = KEY_MOMENT.has(my.label) || my.label === "great";
   const before = v.line[mi - 1].pos.fen(), after = v.line[mi].pos.fen(), side = v.you ? "w" : "b";
+  const mine = (my.color === "w") === v.you, who = mine ? "the player" : "the opponent", other = mine ? "the opponent" : "the player";
+  const Who = who[0].toUpperCase() + who.slice(1), Other = other[0].toUpperCase() + other.slice(1);
   const facts = [`The player plays ${v.you ? "White" : "Black"}.`,
-    `The player's move ${my.san} ${SAY[my.label]}${my.loss > 1 ? `: it lost ${my.loss}% win chance` : ""}.`];
-  if (!my.is_best && my.label !== "book") facts.push(`Instead of ${my.san}, the player's best move was ${my.best_san} (Stockfish's choice for the player, not a reply).${full ? ` Stockfish's line: ${my.best_line}.` : ""}`);
+    `${Who}'s move ${my.san} ${SAY[my.label]}${my.loss > 1 ? `: it lost ${my.loss}% win chance` : ""}.`];
+  if (!my.is_best && my.label !== "book") facts.push(`Instead of ${my.san}, ${who}'s best move was ${my.best_san} (Stockfish's choice for ${who}, not a reply).${full ? ` Stockfish's line: ${my.best_line}.` : ""}`);
   else if (my.label !== "book") facts.push(`${my.san} was Stockfish's top move.${full && my.best_line ? ` Stockfish's line: ${my.best_line}.` : ""}`);
   const lines = [], brill = my.label === "brilliant";
-  if (brill) facts.push(`${my.san} is a brilliant move: a sacrifice that works, played by ${(my.color === "w") === v.you ? "the player" : "the opponent"}.`);
+  if (brill) facts.push(`${my.san} is a brilliant move: a sacrifice that works, played by ${who}. Explain the idea of the sacrifice move by move with Stockfish's line.`);
   if (full) {
-    facts.push(...(my.why || []));
+    facts.push(...(my.why || []).map(x => mine ? x : x.replace(/costs you/g, "costs the opponent")));
     const prevCp = mi > 1 ? v.line[mi - 1].rec.white_cp : 30;
     facts.push(`Evaluation before the move: ${evText(prevCp)}; after it: ${evText(my.white_cp)}.`);
     const next = [];
     for (let i = mi + 1; i < v.line.length && next.length < 6; i++) {
-      const r = v.line[i].rec, mine = (r.color === "w") === v.you;
-      next.push(`${r.san} (${mine ? "the player" : "the opponent"}: ${LABEL[r.label][1].toLowerCase()})`);
+      const r = v.line[i].rec, m2 = (r.color === "w") === v.you;
+      next.push(`${r.san} (${m2 ? "the player" : "the opponent"}: ${LABEL[r.label][1].toLowerCase()})`);
     }
     if (next.length) {
       const end = v.line[Math.min(v.line.length - 1, mi + next.length)].rec;
       facts.push(`What happened next in the game: ${next.join(", ")}. Evaluation after these moves: ${evText(end.white_cp)}.`);
-      const slip = v.line.slice(mi + 1, mi + 1 + next.length).map(x => x.rec).find(r => (r.color === "w") !== v.you && BADMOVE.has(r.label));
-      if (BADMOVE.has(my.label)) facts.push(slip ? `The opponent did not punish it at once: ${slip.san} ${SAY[slip.label]}.` : "The opponent's next moves were accurate.");
+      const slip = v.line.slice(mi + 1, mi + 1 + next.length).map(x => x.rec).find(r => (r.color === my.color) === false && BADMOVE.has(r.label));
+      if (BADMOVE.has(my.label)) facts.push(slip ? `${Other} did not punish it at once: ${slip.san} ${SAY[slip.label]}.` : `${Other}'s next moves were accurate.`);
     } else facts.push(`This was the last move of the game (${v.r.game.how || "the game ended"}).`);
     const ans = rvAnswer(my);
-    if (ans) lines.push({ fen: after, line: ans, player: side, name: `Stockfish's answer to ${my.san}` });
+    if (ans) {
+      lines.push({ fen: after, line: ans, player: side, name: `Stockfish's answer to ${my.san}` });
+      if (BADMOVE.has(my.label) && my.label !== "miss") facts.push(`What ${other} should have played to punish ${my.san} is Stockfish's answer: ${ans}. Explain its idea move by move.`);
+    }
+    if (my.label === "miss" && my.best_line) facts.push(`${Who} missed ${my.best_san}: explain Stockfish's line ${my.best_line} move by move, the chance that was missed.`);
+    if (my.label === "great" && my.best_line) facts.push(`${my.san} was the only good move: explain the idea of Stockfish's line ${my.best_line} move by move.`);
     if (my.best_line) lines.push({ fen: before, line: my.best_line, player: side, name: "Stockfish's best line" });
   }
   return { facts, lines, fens: [before, after], style: brill ? "brilliant" : full ? "review" : "short",
-    cache: `${brill ? "rv4" : "rv3"}:${v.r.game.id}:${mi}:${v.r.labelStyle}`, delay: KEY_MOMENT.has(my.label) ? 0 : my.label === "great" ? 2000 : 1200 };
+    cache: `${brill ? "rv5" : "rv4"}:${v.r.game.id}:${mi}:${v.r.labelStyle}`, delay: KEY_MOMENT.has(my.label) ? 0 : my.label === "great" ? 2000 : 1200 };
 }
 const IDEA_FOR = new Set(["brilliant", "great", "inaccuracy", "miss", "mistake", "blunder"]);
 function reviewTemplate(v, mi) {
