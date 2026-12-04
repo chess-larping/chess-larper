@@ -20,6 +20,12 @@ Visitors only ever get the page in `public/`. The Python in `api/` and `dx/` run
 
 From a terminal instead: `npx vercel` in this folder, then `npx vercel --prod`.
 
+## Moving an account from your PC
+
+Run on your PC:  python trainer/port_account.py <your account name>  (add  --reviews <chess.com name>  to copy your
+reviewed games too). It asks for KV_REST_API_URL and KV_REST_API_TOKEN from the database's page in Vercel (Storage).
+The same password works on the site afterwards.
+
 ## Good to know
 
 - Stockfish (the official Linux build, about 80 MB) is downloaded from GitHub when a server starts, which adds a
