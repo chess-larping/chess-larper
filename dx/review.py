@@ -1,0 +1,942 @@
+"""Deep game review with Stockfish, a report across your games, a target-rating plan, and drills made
+from your own mistakes.
+
+Numbers used (all standard, none secret):
+  win %      = 50 + 50 * (2 / (1 + exp(-0.00368208 * cp)) - 1)       (Lichess's curve)
+  accuracy   = 103.1668 * exp(-0.04354 * win% lost) - 3.1669         (Lichess's curve)
+  est. rating = 3100 * exp(-0.0125 * average centipawn loss)           (a rough fit, labelled as such)
+Move labels by win % lost: Excellent <= 2, Good <= 5, Inaccuracy <= 10, Mistake <= 20, Blunder > 20.
+"""
+import json
+import math
+import os
+import re
+import threading
+import time
+from collections import Counter, defaultdict
+
+import chess
+import chess.engine
+
+import chesscom
+import mine
+from coach import balance, king_pressure, mobility, name, play_line, sq, threat_changes, threat_text
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+import kv  # noqa: E402
+CACHE = os.path.join(kv.data_dir(HERE), "reviews")
+VERSION = 6                       # bump to re-analyse cached games after changing the rules
+NODES = {"quick": int(os.environ.get("REVIEW_NODES") or 300_000), "deep": 1_500_000}
+CHECK_NODES = 400_000
+MATE = mine.MATE
+K_ACPL = 0.0125                    # steepness of the ACPL -> rating curve
+CLIP = 1000                        # centipawn loss is counted with evals clipped to +-10 pawns
+
+LABELS = ["brilliant", "great", "best", "excellent", "good", "book", "inaccuracy", "mistake", "miss", "blunder"]
+BAD = {"inaccuracy", "mistake", "miss", "blunder"}
+
+
+# ---------- the curves ----------
+def win_pct(cp):
+    cp = max(-2000, min(2000, cp))
+    return 50 + 50 * (2 / (1 + math.exp(-0.00368208 * cp)) - 1)
+
+
+def move_accuracy(loss):
+    return max(0.0, min(100.0, 103.1668 * math.exp(-0.04354 * loss) - 3.1669))
+
+
+def accuracy(values):
+    """Mean of the arithmetic and harmonic means, so one disaster counts but does not wipe out a game."""
+    if not values:
+        return None
+    mean = sum(values) / len(values)
+    harm = len(values) / sum(1 / max(v, 1) for v in values)
+    return round((mean + harm) / 2, 1)
+
+
+def est_rating(acpl):
+    if acpl is None:
+        return None
+    return int(max(100, min(3200, 3100 * math.exp(-K_ACPL * acpl))) / 10) * 10
+
+
+def clip(cp):
+    return max(-CLIP, min(CLIP, cp))
+
+
+# ---------- the engine ----------
+class Engine:
+    """One Stockfish process shared by the review queue and the drill checker, one request at a time."""
+
+    def __init__(self, threads=6, hash_mb=256):
+        self.lock = threading.Lock()
+        self.threads, self.hash = threads, hash_mb
+        self.e = None
+
+    def _open(self):
+        if self.e is None:
+            self.e = chess.engine.SimpleEngine.popen_uci(mine.engine_path(), timeout=120)
+            threads = int(os.environ.get("SF_THREADS") or min(self.threads, os.cpu_count() or 1))
+            self.e.configure({"Threads": threads, "Hash": int(os.environ.get("SF_HASH") or self.hash)})
+
+    def lines(self, b, nodes, multipv=2):
+        """[(move, cp for the side to move, pv)] best first."""
+        with self.lock:
+            self._open()
+            try:
+                infos = self.e.analyse(b, chess.engine.Limit(nodes=nodes), multipv=multipv)
+            except chess.engine.EngineTerminatedError:
+                self.e = None
+                raise
+        if isinstance(infos, dict):
+            infos = [infos]
+        out = []
+        for i in infos:
+            if i.get("pv"):
+                out.append((i["pv"][0], i["score"].pov(b.turn).score(mate_score=MATE), i["pv"]))
+        return out
+
+    def close(self):
+        with self.lock:
+            if self.e:
+                self.e.quit()
+                self.e = None
+
+
+ENGINE = Engine()
+
+
+# ---------- reading the PGN ----------
+def parse_tc(tc):
+    """'600' -> (600, 0); '180+2' -> (180, 2); daily games -> (None, 0)."""
+    if not tc or "/" in tc:
+        return None, 0
+    base, _, inc = tc.partition("+")
+    try:
+        return int(base), int(inc or 0)
+    except ValueError:
+        return None, 0
+
+
+def plies_of(pgn):
+    game = chesscom.read_pgn(pgn)
+    b = game.board()
+    out = []
+    for node in game.mainline():
+        out.append({"board": b.copy(stack=False), "move": node.move, "clock": node.clock()})
+        b.push(node.move)
+    return out, b
+
+
+def phase_of(b, ply, was_endgame):
+    if was_endgame:
+        return "endgame"
+    heavy = sum(mine.VAL[p.piece_type] for p in b.piece_map().values() if p.piece_type not in (chess.PAWN, chess.KING))
+    queens = len(b.pieces(chess.QUEEN, chess.WHITE)) + len(b.pieces(chess.QUEEN, chess.BLACK))
+    if heavy <= 13 or (queens == 0 and heavy <= 20):
+        return "endgame"
+    return "opening" if ply < 20 else "middlegame"
+
+
+# ---------- one game ----------
+BEST_CP = 10        # a move within 0.1 pawn of Stockfish's top move counts as Best (engines disagree at that size)
+EXCELLENT_CP = 40   # Excellent: at most 2% win chance AND at most 0.4 pawn away from the top move
+
+
+def quality(is_best, loss, cp_best, cp_after):
+    """Best/Excellent/Good/Inaccuracy/Mistake/Blunder from Stockfish's evals of the best move and the played move.
+    Mistakes are by win chance lost (Lichess's scale). The good labels also need the raw eval to be close: once a game
+    is decided, almost every move loses under 1% win chance, and that alone made far too many moves "Best"."""
+    if loss > 20:
+        return "blunder"
+    if loss > 10:
+        return "mistake"
+    if loss > 5:
+        return "inaccuracy"
+    diff = max(0, cp_best - cp_after)
+    if is_best or diff <= BEST_CP:
+        return "best"
+    if loss <= 2 and diff <= EXCELLENT_CP:
+        return "excellent"
+    return "good"
+
+
+def classify(i, p, prev, book_plies, legal):
+    """p is this ply's record; prev is the opponent's previous ply (or None)."""
+    if i < book_plies:
+        return "book"
+    loss = p["loss"]
+    if prev is not None and prev["loss"] >= 10 and prev["label"] in ("mistake", "blunder", "miss") and loss >= 10:
+        if not (loss > 20 and p["wp_after"] < 30):
+            return "miss"
+    q = quality(p["is_best"], loss, p["cp_best"], p["cp_after"])
+    if q == "best":
+        if p.get("sac") and loss <= 2 and p["wp_best"] < 90 and p["wp_after"] >= 45:
+            return "brilliant"
+        if p["is_best"] and legal > 1 and p["gap"] >= 15 and p["wp_best"] < 92 and not p["recapture"]:
+            return "great"
+    return q
+
+
+def explain(board, m, after, refutation, best_m, best_line):
+    """Why a move went wrong, from the board and Stockfish's lines. Names the better move: this is a review."""
+    color = board.turn
+    out, arrows = [], []
+    left, allowed, _ = threat_changes(board, after)
+    if left:
+        out.append(threat_text(after, left[0], "It doesn't deal with the threat"))
+    if allowed:
+        out.append(threat_text(after, allowed[0], "It allows"))
+    for t in left[:1] + allowed[:1]:
+        arrows.append([sq(t[0].from_square), sq(t[0].to_square), "r"])
+    shown = list(refutation[:4])  # a review may show the whole line: you are not solving this position now
+    end, trade, drawn = play_line(board, m, shown)
+    material = balance(board, color) - balance(end, color)
+    if shown:
+        out.append(f"Stockfish's answer: {after.variation_san(shown)}" + (f", which costs you {material} point{'s' if material != 1 else ''} of material." if material >= 1 else "."))
+    if best_m is not None and best_m != m:
+        top = board.copy(stack=False)
+        top.push(best_m)
+        if mobility(top, color) - mobility(after, color) >= 6:
+            out.append("It leaves your pieces less active than the better move does.")
+        if king_pressure(after, color) - king_pressure(top, color) >= 2:
+            out.append("It weakens the squares around your king.")
+        arrows.append([sq(best_m.from_square), sq(best_m.to_square), "g"])
+    if not out:
+        out.append("The difference is positional.")
+    arrows[:0] = drawn[:3]
+    return out, arrows, material
+
+
+def analyse_game(summary, depth="quick", progress=None):
+    nodes = NODES[depth]
+    plies, final = plies_of(summary["pgn"])
+    n = len(plies)
+    evals = []                                        # for every position, (lines) from the mover's view
+    for i in range(n + 1):
+        b = plies[i]["board"] if i < n else final
+        if b.is_game_over():
+            evals.append(None)
+        else:
+            evals.append(ENGINE.lines(b, nodes, multipv=2))
+        if progress:
+            progress(i + 1, n + 1)
+
+    base, inc = parse_tc(summary.get("time_control"))
+    you = chess.WHITE if summary["you_white"] else chess.BLACK
+    book = summary.get("book_plies", 0)
+    out, prev_by_color, last_clock = [], {}, {chess.WHITE: base, chess.BLACK: base}
+    endgame = False
+    for i, p in enumerate(plies):
+        b, m = p["board"], p["move"]
+        lines = evals[i] or []
+        best_m, best_cp, best_pv = lines[0] if lines else (m, 0, [m])
+        own = next((l for l in lines if l[0] == m), None)
+        nxt = evals[i + 1]
+        if own is not None:
+            after_cp = own[1]
+            refutation = list(own[2][1:])
+        elif nxt is None:
+            a = b.copy(stack=False)
+            a.push(m)
+            after_cp = MATE if a.is_checkmate() else 0
+            refutation = []
+        else:
+            after_cp = -nxt[0][1]
+            refutation = list(nxt[0][2])
+        if m == best_m:
+            after_cp = max(after_cp, best_cp)
+        second = lines[1][1] if len(lines) > 1 else None
+        wp_best, wp_after = win_pct(best_cp), win_pct(after_cp)
+        a = b.copy(stack=False)
+        a.push(m)
+        phase = phase_of(b, i, endgame)
+        endgame = phase == "endgame"
+        prev = out[i - 1] if i else None
+        rec = {
+            "ply": i, "san": b.san(m), "uci": m.uci(), "color": "w" if b.turn else "b", "fen": b.fen(),
+            "best_uci": best_m.uci(), "best_san": b.san(best_m), "best_line": b.variation_san(best_pv[:6]) if best_pv else "",
+            "cp_best": best_cp, "cp_after": after_cp, "white_cp": after_cp if b.turn else -after_cp,
+            "wp_best": round(wp_best, 1), "wp_after": round(wp_after, 1),
+            "loss": round(max(0.0, wp_best - wp_after), 1), "cpl": max(0, clip(best_cp) - clip(after_cp)),
+            "gap": round(wp_best - win_pct(second), 1) if second is not None else 0,
+            "is_best": m == best_m, "phase": phase,
+            "recapture": bool(prev and b.is_capture(m) and plies[i - 1]["board"].is_capture(plies[i - 1]["move"]) and plies[i - 1]["move"].to_square == m.to_square),
+        }
+        if m == best_m:
+            rec["loss"], rec["cpl"] = 0.0, 0
+        if rec["loss"] <= 2 and wp_best < 90:
+            rec["sac"] = bool(mine.is_sacrifice(b, m))
+        legal = b.legal_moves.count()
+        rec["label"] = classify(i, rec, prev, book, legal)
+        rec.pop("sac", None)
+        rec["acc"] = round(100.0 if rec["label"] == "book" else move_accuracy(rec["loss"]), 1)
+        # clocks
+        if p["clock"] is not None and base:
+            spent = (last_clock[b.turn] or base) - p["clock"] + inc
+            rec["clock"], rec["spent"] = round(p["clock"], 1), round(max(0.0, spent), 1)
+            last_clock[b.turn] = p["clock"]
+        if rec["label"] in BAD and rec["label"] != "inaccuracy":
+            why, arrows, material = explain(b, m, a, refutation, best_m, best_pv)
+            rec["why"], rec["arrows"], rec["material"] = why, arrows, material
+        out.append(rec)
+
+    return {"version": VERSION, "depth": depth, "nodes": nodes, "game": {k: v for k, v in summary.items() if k != "pgn"},
+            "pgn": summary["pgn"], "moves": out, "you": "w" if you else "b", "stats": game_stats(out, summary, base, inc)}
+
+
+def side_stats(moves, color):
+    mine_ = [m for m in moves if m["color"] == color]
+    played = [m for m in mine_ if m["label"] != "book"]
+    acpl = round(sum(m["cpl"] for m in played) / len(played)) if played else None
+    counts = Counter(m["label"] for m in mine_)
+    phases = {}
+    for ph in ("opening", "middlegame", "endgame"):
+        pm = [m for m in mine_ if m["phase"] == ph]
+        pp = [m for m in pm if m["label"] != "book"]
+        if pm:
+            pa = round(sum(m["cpl"] for m in pp) / len(pp)) if pp else 0
+            phases[ph] = {"moves": len(pm), "accuracy": accuracy([m["acc"] for m in pm]), "acpl": pa,
+                          "rating": est_rating(pa) if len(pp) >= 3 else None}
+    return {"accuracy": accuracy([m["acc"] for m in mine_]), "acpl": acpl, "rating": est_rating(acpl),
+            "counts": {k: counts.get(k, 0) for k in LABELS}, "phases": phases}
+
+
+def habits(moves, color):
+    """Rule-of-thumb checks for your play, each {key, title, ok, text}."""
+    plies, final = None, None
+    mine_ = [m for m in moves if m["color"] == color]
+    out = []
+    boards = [chess.Board(m["fen"]) for m in mine_]
+    white = color == "w"
+    home_minor = [chess.B1, chess.G1, chess.C1, chess.F1] if white else [chess.B8, chess.G8, chess.C8, chess.F8]
+    castled_at = next((k + 1 for k, m in enumerate(mine_) if m["san"].startswith("O-O")), None)
+    if len(mine_) >= 12:
+        out.append({"key": "castle", "title": "Castle early", "ok": bool(castled_at and castled_at <= 12),
+                    "text": f"Castled on move {castled_at}." if castled_at else "You never castled."})
+    if len(mine_) >= 10:
+        b = boards[9]
+        undeveloped = [sq(s) for s in home_minor if (p := b.piece_at(s)) and p.color == (color == "w") and p.piece_type in (chess.KNIGHT, chess.BISHOP)]
+        out.append({"key": "develop", "title": "Develop knights and bishops", "ok": len(undeveloped) <= 1,
+                    "text": "By move 10 your minor pieces were out." if len(undeveloped) <= 1 else f"On move 10 pieces were still at home on {', '.join(undeveloped)}."})
+    if len(mine_) >= 6:
+        b = boards[5]
+        cent = [s for s in (chess.D4, chess.E4, chess.D5, chess.E5, chess.C4, chess.C5)
+                if (p := b.piece_at(s)) and p.piece_type == chess.PAWN and p.color == white]
+        out.append({"key": "centre", "title": "Claim the centre", "ok": bool(cent),
+                    "text": "You put a pawn in the centre early." if cent else "No pawn of yours reached the centre in the first 6 moves."})
+    early_q = [k + 1 for k, m in enumerate(mine_[:6]) if m["san"].startswith("Q") and "x" not in m["san"]]
+    out.append({"key": "queen", "title": "Don't bring the queen out early", "ok": not early_q,
+                "text": f"Queen moved on move {early_q[0]} before the other pieces were out." if early_q else "Your queen stayed back in the opening."})
+    loose = [m for m in mine_ if m.get("material", 0) >= 2]
+    out.append({"key": "loose", "title": "Keep pieces protected", "ok": not loose,
+                "text": f"{len(loose)} move{'s' if len(loose) != 1 else ''} lost material to a simple line." if loose else "You never dropped material to a simple line."})
+    return out
+
+
+def game_stats(moves, summary, base, inc):
+    color = "w" if summary["you_white"] else "b"
+    you, opp = side_stats(moves, color), side_stats(moves, "b" if color == "w" else "w")
+    mine_ = [m for m in moves if m["color"] == color]
+    t_fast = max(1.5, min(10.0, (base or 600) / 120))
+    trouble = max(10.0, (base or 600) * 0.1)
+    fast = [m["ply"] for m in mine_ if m["label"] in ("mistake", "blunder", "miss") and m.get("spent") is not None
+            and m["spent"] < t_fast and m.get("clock", 0) > trouble]
+    in_trouble = [m["ply"] for m in mine_ if m.get("clock") is not None and m["clock"] < trouble]
+    trouble_errors = [m["ply"] for m in mine_ if m.get("clock") is not None and m["clock"] < trouble and m["label"] in ("mistake", "blunder", "miss")]
+    spent = [m["spent"] for m in mine_ if m.get("spent") is not None]
+    # converting: the first time you stood clearly better, and whether it held
+    peak = next((m for m in mine_ if m["wp_best"] >= 80), None)
+    thrown = None
+    if peak and summary["outcome"] != "win":
+        thrown = next((m for m in mine_ if m["ply"] >= peak["ply"] and m["loss"] >= 10), None)
+    book_exit = summary.get("book_plies", 0)
+    return {"you": you, "opp": opp, "fast_errors": fast, "time_trouble": in_trouble[:1], "trouble_errors": trouble_errors,
+            "avg_spent": round(sum(spent) / len(spent), 1) if spent else None, "fast_threshold": t_fast,
+            "had_win": bool(peak), "threw_win": thrown["ply"] if thrown else None, "book_exit": book_exit,
+            "habits": habits(moves, color), "moments": key_moments(mine_)}
+
+
+def key_moments(mine_):
+    bad = [m for m in mine_ if m["label"] in BAD]
+    bad.sort(key=lambda m: -m["loss"])
+    good = [m for m in mine_ if m["label"] in ("brilliant", "great")]
+    return {"worst": [m["ply"] for m in bad[:5]], "best": [m["ply"] for m in good[:3]]}
+
+
+# ---------- cache and queue ----------
+def path_for(user, gid):
+    return os.path.join(CACHE, chesscom.clean_user(user), f"{gid}.json")
+
+
+def load(user, gid):
+    if kv.enabled():
+        r = kv.get_json(f"review:{chesscom.clean_user(user)}:{gid}")
+        return r if r and r.get("version") == VERSION else None
+    p = path_for(user, gid)
+    if not os.path.exists(p):
+        return None
+    with open(p, encoding="utf-8") as f:
+        r = json.load(f)
+    return r if r.get("version") == VERSION else None
+
+
+def store(user, gid, r):
+    if kv.enabled():
+        u = chesscom.clean_user(user)
+        kv.set_json(f"review:{u}:{gid}", r)
+        kv.add(f"reviews:{u}", gid)
+        return
+    p = path_for(user, gid)
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    tmp = p + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(r, f)
+    os.replace(tmp, p)
+
+
+class Queue:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.jobs = []                     # [(user, summary, depth)]
+        self.current = None                # {"id", "done", "total"}
+        self.errors = {}
+        self.thread = None
+        self.inline = False                # serverless: no thread, the request does the work (inline_run)
+
+    def inline_run(self, user, summaries, depth="quick", budget=None):
+        """Review the first game that needs it within this request; the rest come back as `queued` for the page to resend."""
+        import time as _t
+        budget = budget or float(os.environ.get("REVIEW_BUDGET") or 40)
+        t0, todo = _t.time(), []
+        for s in summaries:
+            r = load(user, s["id"])
+            if not (r and (r["depth"] == depth or r["depth"] == "deep")):
+                todo.append(s)
+        done = 0
+        while todo and (done == 0 or _t.time() - t0 < budget / 3):
+            s = todo.pop(0)
+            try:
+                store(user, s["id"], analyse_game(s, depth))
+            except Exception as e:
+                self.errors[s["id"]] = f"{type(e).__name__}: {e}"
+            done += 1
+        return {"added": done, "current": None, "queued": [s["id"] for s in todo], "errors": dict(self.errors), "inline": True}
+
+    def add(self, user, summaries, depth="quick", first=False):
+        """first: put these ahead of the waiting games (a game you just played, waiting for its coach review)."""
+        user = chesscom.clean_user(user)
+        added = 0
+        with self.lock:
+            queued = {(u, s["id"]) for u, s, _ in self.jobs}
+            for s in summaries:
+                r = load(user, s["id"])
+                if (user, s["id"]) in queued or (r and (r["depth"] == depth or r["depth"] == "deep")):
+                    continue
+                if first:
+                    self.jobs.insert(added, (user, s, depth))
+                else:
+                    self.jobs.append((user, s, depth))
+                added += 1
+            if not self.inline and (self.thread is None or not self.thread.is_alive()):
+                self.thread = threading.Thread(target=self.run, daemon=True)
+                self.thread.start()
+        return added
+
+    def run(self):
+        while True:
+            with self.lock:
+                if not self.jobs:
+                    self.current = None
+                    return
+                user, s, depth = self.jobs.pop(0)
+                self.current = {"id": s["id"], "done": 0, "total": 1, "depth": depth}
+
+            def prog(done, total):
+                self.current.update(done=done, total=total)
+            try:
+                store(user, s["id"], analyse_game(s, depth, prog))
+            except Exception as e:  # keep the queue going; the game shows the error
+                self.errors[s["id"]] = f"{type(e).__name__}: {e}"
+
+    def status(self):
+        with self.lock:
+            return {"current": dict(self.current) if self.current else None,
+                    "queued": [s["id"] for _, s, _ in self.jobs], "errors": dict(self.errors)}
+
+
+QUEUE = Queue()
+
+
+def reviewed(user, play=False):
+    """Your reviewed chess.com games. Games played here against Stockfish ("play-" ids) only with play=True,
+    so they don't mix into the rating report."""
+    folder = os.path.join(CACHE, chesscom.clean_user(user))
+    out = []
+    if kv.enabled():
+        for gid in kv.members(f"reviews:{chesscom.clean_user(user)}"):
+            if play or not gid.startswith("play-"):
+                r = load(user, gid)
+                if r:
+                    out.append(r)
+    elif os.path.isdir(folder):
+        for f in os.listdir(folder):
+            if f.endswith(".json") and (play or not f.startswith("play-")):
+                r = load(user, f[:-5])
+                if r:
+                    out.append(r)
+    out.sort(key=lambda r: -r["game"]["end"])
+    return out
+
+
+def light(r):
+    """What the games list needs about a reviewed game."""
+    s = r["stats"]
+    return {"accuracy": s["you"]["accuracy"], "opp_accuracy": s["opp"]["accuracy"], "rating": s["you"]["rating"],
+            "counts": s["you"]["counts"], "depth": r["depth"], "threw_win": s["threw_win"] is not None,
+            "fast_errors": len(s["fast_errors"])}
+
+
+# ---------- report across games ----------
+AREAS = [
+    ("blunders", "Blunders", "Big one-move errors: mistakes and blunders that hand over the game."),
+    ("time", "Time use", "Errors made too fast, or in time trouble."),
+    ("tactics", "Tactics", "Finding the one good move when there is only one, and punishing your opponent's errors."),
+    ("converting", "Converting", "Turning a winning position into a win."),
+    ("openings", "Openings", "Your first ten moves: how much you lose before the middlegame starts."),
+]
+
+
+def area_moves(r):
+    """For each area, the plies of your moves that belong to it (as a set), for one reviewed game."""
+    you = r["you"]
+    mine_ = [m for m in r["moves"] if m["color"] == you]
+    s = r["stats"]
+    fast = set(s["fast_errors"]) | set(s["trouble_errors"])
+    peak = next((m["ply"] for m in mine_ if m["wp_best"] >= 80), None)
+    return {
+        "blunders": {m["ply"] for m in mine_ if m["label"] in ("mistake", "blunder")},
+        "time": fast,
+        "tactics": {m["ply"] for m in mine_ if (m["gap"] >= 15 or m["label"] == "miss") and m["loss"] > 5},
+        "converting": {m["ply"] for m in mine_ if peak is not None and m["ply"] >= peak and m["wp_best"] >= 70 and m["loss"] > 5},
+        "openings": {m["ply"] for m in mine_ if m["ply"] < 20 and m["label"] != "book" and m["loss"] > 5},
+    }
+
+
+def report(user, games=None, target=None, current=None):
+    rs = reviewed(user)
+    if games:
+        keep = {g for g in games}
+        rs = [r for r in rs if r["game"]["id"] in keep]
+    if not rs:
+        return {"games": 0}
+    you_moves = []
+    per_area = defaultdict(set)
+    for r in rs:
+        ym = [m for m in r["moves"] if m["color"] == r["you"] and m["label"] != "book"]
+        you_moves += [(r["game"]["id"], m) for m in ym]
+        for k, plies in area_moves(r).items():
+            per_area[k] |= {(r["game"]["id"], p) for p in plies}
+    n = len(you_moves)
+    total_cpl = sum(m["cpl"] for _, m in you_moves)
+    acpl = total_cpl / n if n else 0
+    est = est_rating(acpl)
+    normal = sorted(m["cpl"] for _, m in you_moves)
+    typical = normal[len(normal) // 2] if normal else 0
+
+    outcome = Counter(r["game"]["outcome"] for r in rs)
+    counts = Counter()
+    for r in rs:
+        counts.update(r["stats"]["you"]["counts"])
+    games_n = len(rs)
+
+    def cost(keys):
+        """Rating points these moves cost: ACPL if each had been an ordinary move for you, through the curve."""
+        saved = sum(max(0, m["cpl"] - typical) for gid, m in you_moves if (gid, m["ply"]) in keys)
+        new = (total_cpl - saved) / n if n else 0
+        return math.exp(K_ACPL * (acpl - new))   # multiplier on rating
+
+    base = current or est
+    areas = []
+    for key, title, about in AREAS:
+        keys = per_area[key]
+        mult = cost(keys)
+        gain = int(round(base * (mult - 1)))
+        areas.append({"key": key, "title": title, "about": about, "count": len(keys), "per_game": round(len(keys) / games_n, 2),
+                      "points": gain, "score": area_score(key, rs)})
+    areas.sort(key=lambda a: -a["points"])
+
+    phases = defaultdict(list)
+    for r in rs:
+        for ph, v in r["stats"]["you"]["phases"].items():
+            if v["acpl"] is not None and v["rating"]:
+                phases[ph].append((v["moves"], v["acpl"], v["accuracy"] or 0))
+    phase_out = {}
+    for ph, vals in phases.items():
+        mv = sum(v[0] for v in vals)
+        pa = sum(v[0] * v[1] for v in vals) / mv
+        phase_out[ph] = {"acpl": round(pa), "rating": est_rating(pa), "accuracy": round(sum(v[0] * v[2] for v in vals) / mv, 1)}
+
+    openings = defaultdict(lambda: {"games": 0, "score": 0.0, "acc": [], "book": [], "white": 0})
+    for r in rs:
+        g = r["game"]
+        o = openings[(g["opening"] or "Unknown", "w" if g["you_white"] else "b")]
+        o["games"] += 1
+        o["score"] += {"win": 1, "draw": 0.5}.get(g["outcome"], 0)
+        o["acc"].append(r["stats"]["you"]["phases"].get("opening", {}).get("accuracy") or 0)
+        o["book"].append(g.get("book_plies", 0))
+    open_out = [{"name": k[0], "color": k[1], "games": v["games"], "score": round(100 * v["score"] / v["games"]),
+                 "accuracy": round(sum(v["acc"]) / len(v["acc"]), 1), "book": round(sum(v["book"]) / len(v["book"]) / 2, 1)}
+                for k, v in openings.items()]
+    open_out.sort(key=lambda o: (-o["games"], o["name"]))
+
+    trend = [{"end": r["game"]["end"], "elo": r["game"]["you_elo"], "acc": r["stats"]["you"]["accuracy"],
+              "rating": r["stats"]["you"]["rating"], "outcome": r["game"]["outcome"]} for r in reversed(rs)]
+
+    out = {
+        "games": games_n, "moves": n, "acpl": round(acpl), "est_rating": est, "current": current,
+        "accuracy": accuracy([m["acc"] for _, m in you_moves]),
+        "record": {"win": outcome["win"], "draw": outcome["draw"], "loss": outcome["loss"]},
+        "counts": {k: counts.get(k, 0) for k in LABELS}, "per_game": {k: round(counts.get(k, 0) / games_n, 2) for k in LABELS},
+        "areas": areas, "phases": phase_out, "openings": open_out[:12], "trend": trend,
+        "brief": brief(areas, phase_out, counts, games_n, rs),
+    }
+    if target:
+        every = set().union(*per_area.values())  # areas share moves, so their points cannot simply be added
+        out["plan"] = plan(areas, base, int(target), rs, int(round(base * (cost(every) - 1))))
+    return out
+
+
+def area_score(key, rs):
+    """0-100 for each area, from your own numbers."""
+    yours = [(r, [m for m in r["moves"] if m["color"] == r["you"] and m["label"] != "book"]) for r in rs]
+    if key == "blunders":
+        moves = sum(len(ms) for _, ms in yours) or 1
+        bad = sum(1 for _, ms in yours for m in ms if m["label"] in ("mistake", "blunder"))
+        return int(max(0, 100 - 100 * bad / moves * 4))
+    if key == "time":
+        errs = sum(1 for _, ms in yours for m in ms if m["label"] in ("mistake", "blunder", "miss")) or 1
+        fast = sum(len(r["stats"]["fast_errors"]) + len(r["stats"]["trouble_errors"]) for r, _ in yours)
+        return int(max(0, 100 - 100 * fast / errs))
+    if key == "tactics":
+        chances = [m for _, ms in yours for m in ms if m["gap"] >= 15]
+        found = sum(1 for m in chances if m["loss"] <= 5)
+        return int(100 * found / len(chances)) if chances else 100
+    if key == "converting":
+        had = [r for r, _ in yours if r["stats"]["had_win"]]
+        won = sum(1 for r in had if r["game"]["outcome"] == "win")
+        return int(100 * won / len(had)) if had else 100
+    if key == "openings":
+        acc = [r["stats"]["you"]["phases"].get("opening", {}).get("accuracy") for r, _ in yours]
+        acc = [a for a in acc if a is not None]
+        return int(sum(acc) / len(acc)) if acc else 100
+    return 0
+
+
+def brief(areas, phases, counts, n, rs):
+    """A few plain sentences, all from the numbers above."""
+    out = []
+    top = areas[0]
+    if top["points"] > 0:
+        out.append(f"Your biggest leak is {top['title'].lower()}: about {top['points']} rating points by this estimate ({top['count']} moves in {n} games).")
+    worst_phase = min(phases.items(), key=lambda kv: kv[1]["rating"] or 0)[0] if phases else None
+    best_phase = max(phases.items(), key=lambda kv: kv[1]["rating"] or 0)[0] if phases else None
+    if worst_phase and best_phase and worst_phase != best_phase:
+        out.append(f"You play the {best_phase} best and the {worst_phase} worst.")
+    bl = counts.get("blunder", 0) / n
+    out.append(f"You make {bl:.1f} blunders and {counts.get('mistake', 0) / n:.1f} mistakes per game.")
+    thrown = sum(1 for r in rs if r["stats"]["threw_win"] is not None)
+    if thrown:
+        out.append(f"{thrown} of {n} games were winning for you at some point and not won.")
+    return out
+
+
+DRILLS = {
+    "blunders": ("Fix your blunders", "fix", "Replay the positions where you blundered and find a move that holds."),
+    "time": ("Spot the trap", "trap", "Two moves, one of them is the one you played. Pick the safe one, slowly."),
+    "tactics": ("Missed chances", "chances", "Positions where only one move worked, or your opponent had just erred."),
+    "converting": ("Finish it", "finish", "Start from a winning position you did not win, and win it against the model."),
+    "openings": ("Opening repair", "openings", "Your openings, from where you left the book, plus the matching lesson."),
+}
+
+
+def plan(areas, current, target, rs, total):
+    gap = target - current
+    steps = []
+    for a in areas:
+        title, kind, text = DRILLS[a["key"]]
+        n = sum(1 for d in drills_from(rs) if d["kind"] == kind) if kind != "openings" else None
+        steps.append({"area": a["key"], "title": title, "kind": kind, "text": text, "points": a["points"], "available": n})
+    daily = [s for s in steps if s["points"] > 0][:3] or steps[:2]
+    for i, s in enumerate(daily):
+        s["minutes"] = [15, 10, 10][i]
+    return {"target": target, "current": current, "gap": gap, "reachable": total,
+            "verdict": ("Fixing the leaks below would be worth about the gap, by this estimate." if total >= gap > 0
+                        else "You are already there, by this estimate." if gap <= 0
+                        else "The leaks found so far cover part of the gap; the rest is general strength."),
+            "daily": daily, "all": steps}
+
+
+# ---------- drills ----------
+def drills_from(rs):
+    out = []
+    for r in rs:
+        g = r["game"]
+        mine_ = [m for m in r["moves"] if m["color"] == r["you"]]
+        for m in mine_:
+            base = {"game": g["id"], "fen": m["fen"], "played": m["uci"], "played_san": m["san"], "best": m["best_uci"],
+                    "best_san": m["best_san"], "line": m["best_line"], "loss": m["loss"], "ply": m["ply"], "end": g["end"],
+                    "opp": g["opp"], "why": m.get("why", []), "label": m["label"], "phase": m["phase"]}
+            if m["label"] in ("mistake", "blunder"):
+                out.append(dict(base, kind="fix"))
+                if m["loss"] >= 15:
+                    out.append(dict(base, kind="trap"))
+            if m["label"] == "miss" or (m["gap"] >= 15 and m["loss"] > 5):
+                out.append(dict(base, kind="chances"))
+        thrown = r["stats"]["threw_win"]
+        if thrown is not None:
+            m = r["moves"][thrown]
+            out.append({"game": g["id"], "fen": m["fen"], "kind": "finish", "wp": m["wp_best"], "ply": thrown,
+                        "end": g["end"], "opp": g["opp"], "label": m["label"], "played_san": m["san"]})
+    return out
+
+
+def drills(user):
+    rs = reviewed(user)
+    ds = drills_from(rs)
+    ds.sort(key=lambda d: (-d.get("loss", 0), -d["end"]))
+    return ds
+
+
+# ---------- "what if": play on from a review position against Stockfish at a chosen rating ----------
+PLAY_ENGINE = Engine(threads=1, hash_mb=32)
+SF_MIN_ELO = 1320  # Stockfish's own UCI_Elo cannot go lower
+
+
+def bot_move(fen, moves, elo, rng=None):
+    """A move for the side to move at roughly `elo`. From 1320 up, Stockfish's own strength limit does it.
+    Below that, a weak search picks among its top lines with a softmax whose temperature grows as the rating
+    falls, so it makes the kind of errors weaker players make. Both are approximations."""
+    import random
+    rng = rng or random.Random()
+    b = chess.Board(fen)
+    for u in moves or []:
+        b.push_uci(u)
+    if b.is_game_over():
+        raise ValueError("the game is over")
+    elo = max(100, min(3000, int(elo or 1500)))
+    e = PLAY_ENGINE
+    with e.lock:
+        e._open()
+        if elo >= SF_MIN_ELO:
+            e.e.configure({"UCI_LimitStrength": True, "UCI_Elo": elo, "Skill Level": 20})
+            res = e.e.play(b, chess.engine.Limit(time=0.25))
+            m = res.move
+        else:
+            e.e.configure({"UCI_LimitStrength": False, "Skill Level": 0})
+            infos = e.e.analyse(b, chess.engine.Limit(nodes=20_000), multipv=min(6, b.legal_moves.count()))
+            if isinstance(infos, dict):
+                infos = [infos]
+            cand = [(i["pv"][0], i["score"].pov(b.turn).score(mate_score=MATE)) for i in infos if i.get("pv")]
+            temp = 40 + (SF_MIN_ELO - elo) * 0.3          # centipawns: about 270 at 550
+            top = cand[0][1]
+            w = [math.exp(max(-50.0, (cp - top) / temp)) for _, cp in cand]
+            m = rng.choices([c[0] for c in cand], weights=w)[0]
+    san = b.san(m)
+    b.push(m)
+    ev = None
+    if not b.is_game_over():
+        ev = ENGINE.lines(b, 150_000, multipv=1)[0][1]
+        ev = ev if b.turn == chess.WHITE else -ev
+    state = "checkmate" if b.is_checkmate() else "draw" if b.is_game_over(claim_draw=True) else None
+    return {"uci": m.uci(), "san": san, "white_cp": ev, "state": state, "strength": "stockfish-limit" if elo >= SF_MIN_ELO else "softmax"}
+
+
+def eval_position(fen, moves):
+    b = chess.Board(fen)
+    for u in moves or []:
+        b.push_uci(u)
+    if b.is_checkmate():
+        return {"white_cp": (-MATE if b.turn == chess.WHITE else MATE), "state": "checkmate"}
+    if b.is_game_over(claim_draw=True):
+        return {"white_cp": 0, "state": "draw"}
+    cp = ENGINE.lines(b, 150_000, multipv=1)[0][1]
+    return {"white_cp": cp if b.turn == chess.WHITE else -cp, "state": None}
+
+
+ANALYSIS_ENGINE = Engine(threads=4, hash_mb=128)
+ANALYSIS_NODES = {"fast": 400_000, "deep": 3_000_000}
+
+
+def analysis(fen, multipv=3, depth="fast"):
+    """The analysis board: Stockfish's top lines for any position, evals from White's side (mate as +-(10000 - n))."""
+    b = chess.Board(fen)
+    if not b.is_valid():
+        raise ValueError("That position is not legal.")
+    if b.is_checkmate():
+        return {"white_cp": -MATE if b.turn == chess.WHITE else MATE, "state": "checkmate", "lines": []}
+    if b.is_game_over(claim_draw=False):
+        return {"white_cp": 0, "state": "stalemate" if b.is_stalemate() else "draw", "lines": []}
+    multipv = max(1, min(5, int(multipv or 3), b.legal_moves.count()))
+    e = ANALYSIS_ENGINE
+    with e.lock:
+        e._open()
+        try:
+            infos = e.e.analyse(b, chess.engine.Limit(nodes=ANALYSIS_NODES.get(depth, ANALYSIS_NODES["fast"])), multipv=multipv)
+        except chess.engine.EngineTerminatedError:
+            e.e = None
+            raise
+    if isinstance(infos, dict):
+        infos = [infos]
+    lines = []
+    for i in infos:
+        pv = i.get("pv") or []
+        if not pv:
+            continue
+        s = i["score"].white()
+        cp = (MATE - abs(s.mate())) * (1 if s.mate() > 0 else -1) if s.is_mate() else s.score()
+        x, sans = b.copy(stack=False), []
+        for m in pv[:14]:
+            sans.append(x.san(m))
+            x.push(m)
+        lines.append({"uci": [m.uci() for m in pv[:14]], "san": sans, "white_cp": cp, "mate": s.mate() if s.is_mate() else None})
+    return {"white_cp": lines[0]["white_cp"] if lines else 0, "state": None, "lines": lines,
+            "depth": max((i.get("depth") or 0) for i in infos) if infos else 0}
+
+
+def check_move(fen, uci):
+    """Judge a drill answer: how much it gives up against the best move."""
+    b = chess.Board(fen)
+    m = chess.Move.from_uci(uci)
+    if m not in b.legal_moves:
+        raise ValueError("illegal move")
+    lines = ENGINE.lines(b, CHECK_NODES, multipv=1)
+    best_m, best_cp, pv = lines[0]
+    a = b.copy(stack=False)
+    a.push(m)
+    if a.is_checkmate():
+        after = MATE
+    elif a.is_game_over():
+        after = 0
+    elif m == best_m:
+        after = best_cp
+    else:
+        after = -ENGINE.lines(a, CHECK_NODES, multipv=1)[0][1]
+    loss = round(max(0.0, win_pct(best_cp) - win_pct(after)), 1) if m != best_m else 0.0
+    label = quality(m == best_m, loss, best_cp, after)
+    return {"san": b.san(m), "loss": loss, "label": label, "ok": loss <= 5, "best_san": b.san(best_m), "best": best_m.uci(),
+            "white_cp": after if b.turn == chess.WHITE else -after,
+            "line": b.variation_san(pv[:6]), "wp": round(win_pct(after), 1)}
+
+
+# ---------- Play & Coach: you against Stockfish, Stockfish as the coach ----------
+COACH_NODES = 300_000
+
+
+def coach_check(fen, uci):
+    """Your move judged by Stockfish, for the guided coach. It says why a bad move is bad (the threat it misses or
+    allows, Stockfish's answer and what it costs) but never names the better move: in a game you find your own."""
+    b = chess.Board(fen)
+    m = chess.Move.from_uci(uci)
+    if m not in b.legal_moves:
+        raise ValueError("illegal move")
+    best_m, best_cp, _ = ENGINE.lines(b, COACH_NODES, multipv=1)[0]
+    a = b.copy(stack=False)
+    a.push(m)
+    refutation = []
+    if a.is_checkmate():
+        after = MATE
+    elif a.is_game_over():
+        after = 0
+    else:
+        nxt = ENGINE.lines(a, COACH_NODES, multipv=1)[0]
+        after, refutation = -nxt[1], list(nxt[2])
+        if m == best_m:
+            after = max(after, best_cp)
+    loss = round(max(0.0, win_pct(best_cp) - win_pct(after)), 1) if m != best_m else 0.0
+    label = quality(m == best_m, loss, best_cp, after)
+    out = {"san": b.san(m), "uci": uci, "loss": loss, "label": label, "white_cp": after if b.turn == chess.WHITE else -after,
+           "wp": round(win_pct(after), 1)}
+    if label in BAD:
+        why, arrows, material = explain(b, m, a, refutation, None, None)   # no best move: the guided coach never shows it
+        out.update(why=why, arrows=arrows, material=material)
+    return out
+
+
+def play_summary(user, moves, you_white, elo, outcome, how, mode):
+    """A game you played here, in the same shape as a chess.com game summary, so the full review can run on it."""
+    import time
+    import chess.pgn
+    b = chess.Board()
+    for u in moves:
+        b.push_uci(u)
+    g = chess.pgn.Game.from_board(b)
+    me, bot = user, f"Stockfish {elo}"
+    g.headers.update(Event="Play & Coach", White=me if you_white else bot, Black=bot if you_white else me,
+                     Result={"win": "1-0" if you_white else "0-1", "loss": "0-1" if you_white else "1-0"}.get(outcome, "1/2-1/2"))
+    now = int(time.time())
+    try:
+        import repertoire
+        book = _book_plies(moves)
+    except Exception:
+        book = 0
+    return {"id": f"play-{now}", "pgn": str(g), "you_white": bool(you_white), "white": g.headers["White"], "black": g.headers["Black"],
+            "white_elo": None if you_white else elo, "black_elo": elo if you_white else None, "you_elo": None, "opp_elo": elo,
+            "opp": bot, "outcome": outcome, "how": how, "end": now, "time_control": None, "time_class": "play", "rated": False,
+            "opening": None, "book_plies": book, "url": None, "mode": mode, "moves": len(moves)}
+
+
+def _book_plies(moves):
+    """How long the game followed a line from the opening lessons (repertoire courses and the Openings page)."""
+    import repertoire
+    lines = []
+    for c in repertoire.COURSES:
+        for ch in c["chapters"]:
+            b, ucis = chess.Board(), []
+            for san in [x[0] for x in ch["moves"]]:
+                mv = b.parse_san(san)
+                ucis.append(mv.uci())
+                b.push(mv)
+            lines.append(ucis)
+    best = 0
+    for ln in lines:
+        n = 0
+        while n < min(len(ln), len(moves)) and ln[n] == moves[n]:
+            n += 1
+        best = max(best, n)
+    return best
+
+
+def punish(fen):
+    """How to make the opponent pay for their last move: Stockfish's best move here, its line, and what it wins."""
+    b = chess.Board(fen)
+    best_m, cp, pv = ENGINE.lines(b, COACH_NODES, multipv=1)[0]
+    pv = list(pv) or [best_m]
+    end, _, _ = play_line(b, best_m, pv[1:6])
+    gain = balance(end, b.turn) - balance(b, b.turn)
+    arrows, t = [], b.copy(stack=False)
+    for i, mv in enumerate(pv[:4]):
+        arrows.append([sq(mv.from_square), sq(mv.to_square), "g" if i == 0 else "r" if i % 2 else "b"])
+        t.push(mv)
+    mate = cp >= MATE - 200
+    piece = b.piece_at(best_m.from_square)
+    return {"best_san": b.san(best_m), "best_uci": best_m.uci(), "line": b.variation_san(pv[:6]), "gain": gain, "mate": mate,
+            "white_cp": cp if b.turn == chess.WHITE else -cp, "arrows": arrows,
+            "piece": chess.piece_name(piece.piece_type) if piece else None, "check": b.gives_check(best_m),
+            "capture": b.is_capture(best_m)}
+
+
+def opp_check(fen, uci):
+    """The bot's move judged from its side, and if it was a slip, how you can punish it."""
+    r = coach_check(fen, uci)
+    r.pop("why", None)
+    r.pop("arrows", None)
+    if r["label"] in BAD:
+        a = chess.Board(fen)
+        a.push_uci(uci)
+        if not a.is_game_over():
+            r["punish"] = punish(a.fen())
+            m = punish(fen)        # what Stockfish should have played: often it just missed winning something of yours
+            r["missed"] = {"san": m["best_san"], "gain": m["gain"], "mate": m["mate"]}
+    return r
