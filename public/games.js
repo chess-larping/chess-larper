@@ -439,7 +439,8 @@ function reviewFacts(v, mi) {
     `The player's move ${my.san} ${SAY[my.label]}${my.loss > 1 ? `: it lost ${my.loss}% win chance` : ""}.`];
   if (!my.is_best && my.label !== "book") facts.push(`Instead of ${my.san}, the player's best move was ${my.best_san} (Stockfish's choice for the player, not a reply).${full ? ` Stockfish's line: ${my.best_line}.` : ""}`);
   else if (my.label !== "book") facts.push(`${my.san} was Stockfish's top move.${full && my.best_line ? ` Stockfish's line: ${my.best_line}.` : ""}`);
-  const lines = [];
+  const lines = [], brill = my.label === "brilliant";
+  if (brill) facts.push(`${my.san} is a brilliant move: a sacrifice that works, played by ${(my.color === "w") === v.you ? "the player" : "the opponent"}.`);
   if (full) {
     facts.push(...(my.why || []));
     const prevCp = mi > 1 ? v.line[mi - 1].rec.white_cp : 30;
@@ -459,8 +460,8 @@ function reviewFacts(v, mi) {
     if (ans) lines.push({ fen: after, line: ans, player: side, name: `Stockfish's answer to ${my.san}` });
     if (my.best_line) lines.push({ fen: before, line: my.best_line, player: side, name: "Stockfish's best line" });
   }
-  return { facts, lines, fens: [before, after], style: full ? "review" : "short",
-    cache: `rv3:${v.r.game.id}:${mi}:${v.r.labelStyle}`, delay: KEY_MOMENT.has(my.label) ? 0 : my.label === "great" ? 2000 : 1200 };
+  return { facts, lines, fens: [before, after], style: brill ? "brilliant" : full ? "review" : "short",
+    cache: `${brill ? "rv4" : "rv3"}:${v.r.game.id}:${mi}:${v.r.labelStyle}`, delay: KEY_MOMENT.has(my.label) ? 0 : my.label === "great" ? 2000 : 1200 };
 }
 const IDEA_FOR = new Set(["brilliant", "great", "inaccuracy", "miss", "mistake", "blunder"]);
 function reviewTemplate(v, mi) {

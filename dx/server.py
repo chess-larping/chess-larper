@@ -300,7 +300,7 @@ def create_app(args):
         try:
             facts = list(d.get("facts") or []) + deep.line_facts(d.get("lines"))
             out = ask.coach_line(key, llm, facts, [str(f) for f in (d.get("fens") or [])][:4],
-                                  style=d.get("style") if d.get("style") in ("review", "short") else None)
+                                  style=d.get("style") if d.get("style") in ("review", "brilliant", "short") else None)
         except Exception as e:  # Groq down or out of quota: the facts are still on screen
             traceback.print_exc()
             return {"text": None, "reason": f"{type(e).__name__}"}

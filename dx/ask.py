@@ -594,6 +594,13 @@ REVIEW_STYLE = (
     "You may describe Stockfish's line and the game's next moves move by move as they are written in the facts. ")
 
 
+BRILLIANT_STYLE = REVIEW_STYLE + (
+    "This move is BRILLIANT, a real sacrifice that works, so go all out: hype it up like the YouTuber losing their mind on stream "
+    "(for example \"OH MY GOODNESS!\", \"what a move!\", \"absolutely disgusting... in the best way\"), with one or two exclamations and "
+    "real excitement, but still explain concretely why the sacrifice works using the facts and Stockfish's line. "
+    "If the facts say the opponent played it, give them the credit and hype it all the same. ")
+
+
 SHORT_STYLE = (
     "You are a friendly chess coach talking to the player as \"you\". This move is a normal one: say in ONE short sentence "
     "(at most 22 words) what it does or what idea it follows. ")
@@ -610,13 +617,13 @@ def coach_line(key, llm, facts, fens=None, style=None):
     text = "\n".join(f"- {f}" for f in facts)
     draw = bool(fens)
     msgs = [{"role": "system", "content":
-             (OPENING_STYLE if style == "opening" else PUZZLE_STYLE if style == "puzzle" else REVIEW_STYLE if style == "review" else SHORT_STYLE if style == "short" else
+             (OPENING_STYLE if style == "opening" else PUZZLE_STYLE if style == "puzzle" else REVIEW_STYLE if style == "review" else BRILLIANT_STYLE if style == "brilliant" else SHORT_STYLE if style == "short" else
               "You are a friendly, direct chess coach talking to the player as \"you\". Turn the facts into one or two short sentences "
               "(at most 45 words) that explain the idea: what the move does wrong or right and why it matters. ") +
              "Use only the facts: do not mention any move, square, piece placement or number that is not in them, and do not guess. "
              "If a fact says not to suggest a move, do not name any move other than the ones already in the facts. " +
              ("Do not invent what a line achieves: claims about material, trades or checkmate only if a fact says so. "
-              if style == "review" else
+              if style in ("review", "brilliant") else
               "Do not interpret a line of moves: no claims about trades, exchanges, attacks, plans or what a line achieves unless a fact says it; "
               "you may say a line is Stockfish's line. ") +
              "\"You\" is only the player; the opponent is \"your opponent\" (or Stockfish if the facts say so). "
