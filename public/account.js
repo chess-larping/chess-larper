@@ -4,31 +4,91 @@ function accShowName() {
   const el = $("accName");
   if (el) el.textContent = ACC.user ? ACC.user.name : "Sign in";
 }
+const ACC_MAX = new Set(["best", "played", "right", "runs", "n"]);
+const accObj = x => x && typeof x === "object" && !Array.isArray(x);
+const accStamp = x => accObj(x) ? (typeof x.seen === "number" ? x.seen : typeof x.t === "number" ? x.t : null) : null;
+function accMerge(win, lose, key, parent) {
+  if (win === undefined) return lose;
+  if (lose === undefined) return win;
+  if (accObj(win) && accObj(lose)) {
+    const a = accStamp(win), b = accStamp(lose);
+    if (a != null && b != null) return a >= b ? win : lose;
+    const out = {};
+    for (const k of new Set([...Object.keys(lose), ...Object.keys(win)])) out[k] = accMerge(win[k], lose[k], k, key);
+    return out;
+  }
+  if (Array.isArray(win) && Array.isArray(lose)) {
+    if ([...win, ...lose].every(x => x === null || typeof x !== "object")) {
+      const keep = new Set(win);
+      return lose.filter(x => !keep.has(x)).concat(win);
+    }
+    if ([...win, ...lose].every(x => accObj(x) && typeof x.t === "number")) {
+      const seen = new Set(), all = [...lose, ...win].sort((x, y) => x.t - y.t);
+      return all.filter(x => { const k = JSON.stringify(x); if (seen.has(k)) return false; seen.add(k); return true; }).slice(-Math.max(win.length, lose.length, 300));
+    }
+    return win;
+  }
+  if (typeof win === "number" && typeof lose === "number" && (ACC_MAX.has(key) || ACC_MAX.has(parent))) return Math.max(win, lose);
+  return win;
+}
+function accKeep() { try { localStorage.setItem(STORE_KEY, JSON.stringify(store)); } catch (e) {} }
 function accAdopt(u) {
   ACC.user = u;
   accShowName();
   if (!u) return;
-  const local = store._t || 0;
-  if (u.state && (u.state_t || 0) > local) {
-    const keepMode = store.mode;
-    store = Object.assign({ openings: {}, stats: {}, seen: {} }, u.state);
-    store.mode = keepMode;
-    try { localStorage.setItem(STORE_KEY, JSON.stringify(store)); } catch (e) {}
-    ACC.syncedAt = Date.now();
-    return true;
+  const me = u.name.toLowerCase(), acct = u.state || null, keep = { mode: store.mode, boardGrow: store.boardGrow };
+  let redraw = false;
+  if (acct && store._acct && store._acct !== me) {
+    store = Object.assign({ openings: {}, stats: {}, seen: {} }, acct);
+    redraw = true;
+  } else if (acct && (store._acct !== me || (u.state_t || 0) > (store._synced || 0))) {
+    const accountFirst = store._acct !== me || (u.state_t || 0) >= (store._t || 0);
+    store = accountFirst ? accMerge(acct, store) : accMerge(store, acct);
+    redraw = true;
   }
+  Object.assign(store, keep, { _acct: me, _synced: u.state_t || 0 });
+  if (!store._t || (acct && store._t < (u.state_t || 0))) store._t = u.state_t || Date.now();
+  accKeep();
+  ACC.syncedAt = Date.now();
   accPush(true);
-  return false;
+  return redraw;
 }
-async function accPush(now) {
+async function accPush(now, tries = 2) {
   if (!ACC.user) return;
   clearTimeout(ACC.pushTimer);
+  ACC.pushTimer = null;
   const go = async () => {
-    try { await api("/api/account/state", { state: store, t: store._t || Date.now() }); ACC.syncedAt = Date.now(); ACC.problem = ""; }
-    catch (e) { ACC.problem = e.message; }
+    try {
+      const d = await api("/api/account/state", { state: store, t: store._t || Date.now(), base: store._synced || 0 });
+      if (d.conflict && d.user) {
+        accAdopt(d.user);
+        return;
+      }
+      store._synced = d.saved;
+      accKeep();
+      ACC.syncedAt = Date.now(); ACC.problem = "";
+    } catch (e) {
+      ACC.problem = e.message;
+      if (tries > 1) ACC.pushTimer = setTimeout(() => accPush(true, tries - 1), 8000);
+    }
   };
   if (now) await go(); else ACC.pushTimer = setTimeout(go, 2500);
 }
+function accFlush() {
+  if (!ACC.user || !ACC.pushTimer) return;
+  clearTimeout(ACC.pushTimer);
+  ACC.pushTimer = null;
+  try {
+    fetch("/api/account/state", { method: "POST", keepalive: true, credentials: "same-origin", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ state: store, t: store._t || Date.now(), base: store._synced || 0 }) });
+  } catch (e) {}
+}
+document.addEventListener("visibilitychange", () => { if (document.visibilityState === "hidden") accFlush(); });
+window.addEventListener("pagehide", accFlush);
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState !== "visible" || !ACC.user) return;
+  api("/api/account", {}).then(d => { if (d.user && accAdopt(d.user) && view && mode !== "account") setMode(mode); }).catch(() => {});
+});
 window.onSaved = () => accPush(false);
 async function accInit() {
   try {
@@ -47,8 +107,8 @@ function startAccount() {
 }
 function accPaint(v, msg) {
   const u = ACC.user;
-  const why = `<div class="small">An account is optional. It saves your progress (puzzle rating, opening practice, reviews you opened, settings and
-    your chess.com name) so it follows you to your other devices. Your Groq key is not saved with it: add it once on each device.</div>`;
+  const why = `<div class="small">An account is optional. It saves your progress (puzzle rating, Puzzle Rush scores, opening mastery, drills like Finish it and
+    your mistakes, your goal and plan, settings and your chess.com name) so it follows you to your other devices. Your Groq key is not saved with it: add it once on each device.</div>`;
   if (u) {
     panel.innerHTML = `<div class="rv-head"><span class="star">●</span><span>Account</span></div>
       <div class="coachbox"><div class="face" aria-hidden="true">!!</div><div class="bubble"><div class="hd">Signed in as ${esc(u.name)}</div>

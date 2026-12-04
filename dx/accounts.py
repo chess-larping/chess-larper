@@ -187,15 +187,18 @@ def who(token):
     return get_user(s["user"]) if s else None
 
 
-def save_state(token, state, t):
+def save_state(token, state, t, base=None):
     raw = json.dumps(state)
     if len(raw) > MAX_STATE:
         raise ValueError("Too much data to save.")
     u = who(token or "")
     if not u:
         raise ValueError("Not signed in.")
-    # Only this account's own key is written, so nothing else can be lost. (Two of your own devices saving in the same
-    # moment: the last one wins, as before.)
+    # base: the account copy this device last merged. If another device saved since, don't overwrite its progress:
+    # hand the newer copy back so this device merges both and saves again.
+    if base is not None and u.get("state") and float(u.get("state_t") or 0) > float(base) + 0.5:
+        return {"conflict": True, "user": public(u)}
+    # Only this account's own key is written, so nothing else can be lost.
     u["state"], u["state_t"] = state, float(t or time.time())
     put_user(u)
     return {"saved": u["state_t"]}

@@ -445,7 +445,7 @@ def create_app(args):
     @app.post("/api/account/state")
     @account_call
     def account_state(d):
-        return jsonify(accounts.save_state(request.cookies.get(COOKIE), d.get("state"), d.get("t")))
+        return jsonify(accounts.save_state(request.cookies.get(COOKIE), d.get("state"), d.get("t"), d.get("base")))
 
     # ---------- the legacy pages sit behind a password ----------
     pw_file = os.path.join(HERE, ".legacy_pw")
