@@ -82,7 +82,11 @@ function startGames() {
       <button class="btn" data-g="analyse-new">Review my last 20</button>
       <label class="small"><input type="checkbox" id="ccDeep" ${cc.deep ? "checked" : ""}> Deep (slower, ~5× more nodes)</label>
     </div>
-    <details class="card pgn-imp" id="pgnImp"><summary><b>Import a PGN</b> <span class="small">review any game: over-the-board, Lichess, a game you found</span></summary>
+    <details class="card pgn-imp" id="lookImp"><summary><b>Look up a player</b> <span class="small">review anyone's chess.com game; it doesn't count toward your report, ratings or puzzles</span></summary>
+      <div class="row" style="align-items:flex-end"><label class="field">Their chess.com username<input id="lookUser" value="${esc(cc.lookUser || "")}" autocomplete="off" spellcheck="false"></label>
+        <button class="btn main" data-g="look">Show their games</button></div>
+      <div id="lookList"></div><div id="lookMsg" class="small" role="status"></div></details>
+    <details class="card pgn-imp" id="pgnImp"><summary><b>Import a PGN</b> <span class="small">review any game: over-the-board, Lichess, a game you found. Doesn't count toward your report</span></summary>
       <textarea id="pgnText" rows="5" spellcheck="false" placeholder="Paste the PGN here (headers optional)"></textarea>
       <div class="row" style="align-items:center"><span class="small">I played</span>
         <select id="pgnSide" aria-label="Which side you played"><option value="">Auto (by my username)</option><option value="w">White</option><option value="b">Black</option></select>
@@ -92,6 +96,7 @@ function startGames() {
     <div id="gtable"></div>`;
   $("ccUser").addEventListener("keydown", e => { if (e.key === "Enter") gamesClick({ dataset: { g: "load" } }); });
   $("ccDeep").addEventListener("change", e => { cc.deep = e.target.checked; save(); });
+  $("lookUser").addEventListener("keydown", e => { if (e.key === "Enter") gamesClick({ dataset: { g: "look" } }); });
   if (G.games && G.user === cc.user.toLowerCase()) paintGames(); else loadGames();
   pollStatus();
 }
@@ -150,6 +155,21 @@ function gamesClick(b) {
   const g = b.dataset && b.dataset.g;
   if (!g) return false;
   const cc = CC();
+  if (g === "look") {
+    const u = ($("lookUser").value || "").trim();
+    if (!u) return true;
+    cc.lookUser = u; save();
+    lookPaint(u);
+    return true;
+  }
+  if (g === "look-review") {
+    const msg = $("lookMsg");
+    document.querySelectorAll('[data-g="look-review"]').forEach(x => { x.disabled = true; });
+    lookReview(b.dataset.u, b.dataset.id, t => { msg.textContent = t; })
+      .then(() => { if (view.kind === "games") openReview(b.dataset.id, b.dataset.u); })
+      .catch(e => { msg.textContent = e.message; document.querySelectorAll('[data-g="look-review"]').forEach(x => { x.disabled = false; }); });
+    return true;
+  }
   if (g === "pgn-review") {
     const msg = $("pgnMsg"), btn = b;
     btn.disabled = true;
@@ -168,6 +188,7 @@ function gamesClick(b) {
   else if (g === "analyse") analyse([b.dataset.id], cc.deep);
   else if (g === "analyse-new") analyse(shownGames().filter(x => !x.review).slice(0, 20).map(x => x.id), cc.deep);
   else if (g === "open") openReview(b.dataset.id);
+  else if (g === "look-open") openReview(b.dataset.id, b.dataset.u);
   else return false;
   return true;
 }
@@ -175,7 +196,44 @@ document.addEventListener("click", e => {
   const tr = e.target.closest("tr[data-row]");
   if (tr && !e.target.closest("button") && view && view.kind === "games") openReview(tr.dataset.row);
 });
-function openReview(id) { CC().lastReview = id; save(); setMode("review"); }
+function openReview(id, who) { CC().lastReview = id; CC().lastReviewUser = who || null; save(); setMode("review"); }
+async function lookPaint(u) {
+  const el = $("lookList");
+  el.innerHTML = `<div class="small">Fetching ${esc(u)}'s games from chess.com…</div>`;
+  let d;
+  try { d = await api("/api/games", { user: u, limit: 25 }); }
+  catch (e) { el.innerHTML = `<div class="msg bad">${esc(e.message)}</div>`; return; }
+  if (!d.games.length) { el.innerHTML = `<div class="msg">No recent games for ${esc(u)}.</div>`; return; }
+  el.innerHTML = `<table class="tbl"><thead><tr><th>Date</th><th>White</th><th>Black</th><th>Opening</th><th></th></tr></thead><tbody>${d.games.map(g => {
+    const dt = new Date(g.end * 1000).toLocaleDateString();
+    return `<tr><td>${dt}<div class="small">${esc(g.time_class || "")}</div></td><td>${esc(g.white)} <span class="small">${g.white_elo || ""}</span></td>
+      <td>${esc(g.black)} <span class="small">${g.black_elo || ""}</span></td><td class="small">${esc(g.opening || "")}</td>
+      <td>${g.review ? `<button class="btn" data-g="look-open" data-id="${esc(g.id)}" data-u="${esc(d.user)}">Open review</button>`
+        : `<button class="btn main" data-g="look-review" data-id="${esc(g.id)}" data-u="${esc(d.user)}">Review</button>`}</td></tr>`;
+  }).join("")}</tbody></table>`;
+}
+async function lookReview(user, id, say) {
+  const deep = !!CC().deep;
+  say("Stockfish is reviewing it…");
+  let s = await api("/api/analyse", { user, ids: [id], deep }), fails = 0;
+  for (let k = 0; k < 60; k++) {
+    if (s.inline) {
+      if (!s.current && !(s.queued || []).length) break;
+      if (s.current) say(`Stockfish is reviewing it… ${Math.round(100 * s.current.done / Math.max(1, s.current.total))}%`);
+      try { s = await api("/api/analyse", { user, ids: [id], deep }); fails = 0; } catch (e) { if (++fails >= 3) throw e; }
+      continue;
+    }
+    if (s.errors && s.errors[id]) throw new Error(s.errors[id]);
+    const cur = s.current && s.current.id === id ? s.current : null;
+    if (!cur && !(s.queued || []).includes(id)) break;
+    say(cur ? `Stockfish is reviewing it… ${Math.round(100 * cur.done / Math.max(1, cur.total))}%` : "Waiting for the games ahead of it…");
+    await new Promise(r => setTimeout(r, 800));
+    k = Math.min(k, 5);
+    try { s = await (await fetch("/api/analyse/status")).json(); } catch (e) {}
+  }
+  if (s.errors && s.errors[id]) throw new Error(s.errors[id]);
+  delete G.reviews[id];
+}
 async function reviewPgn(pgn, side, say) {
   const body = { user: CC().user, pgn, side: side || "", deep: !!CC().deep };
   say("Reading the game…");
@@ -203,7 +261,7 @@ async function reviewPgn(pgn, side, say) {
 async function startReview() {
   wide(false);
   board.enabled = false;
-  const cc = CC(), id = cc.lastReview;
+  const cc = CC(), id = cc.lastReview, who = cc.lastReviewUser || cc.user;
   const v = { kind: "greview", id, cur: 0, onClick: reviewClick };
   view = v;
   if (!id) {
@@ -213,7 +271,7 @@ async function startReview() {
   }
   panel.innerHTML = `<div class="msg">Loading the review…</div>`;
   let r;
-  try { r = G.reviews[id] || (G.reviews[id] = await api("/api/game_review", { user: cc.user, id })); }
+  try { r = G.reviews[id] || (G.reviews[id] = await api("/api/game_review", { user: who, id })); }
   catch (e) { panel.innerHTML = `<div class="msg bad">${esc(e.message)}</div><button class="btn" data-mode="games">My Games</button>`; return; }
   if (view !== v) return;
   v.r = r;
@@ -307,7 +365,7 @@ function reviewShow(v) {
   const s = r.stats;
   const wSt = v.you ? s.you : s.opp, bSt = v.you ? s.opp : s.you;
   const title = `<div class="rv-head">${v.page === "moves" ? `<button class="textbtn" data-g="summary" aria-label="Back to the summary">‹</button>` : ""}
-      <span class="star">★</span><span>Game Review</span></div>`;
+      <span class="star">★</span><span>Game Review</span>${CC().lastReviewUser ? `<span class="small" style="margin-left:auto">${esc(CC().lastReviewUser)}'s game · not counted for you</span>` : ""}</div>`;
   if (v.page === "summary") {
     const yourSt = v.you ? s.you : s.opp;
     const res = g.outcome === "win" ? "You won" : g.outcome === "loss" ? "You lost" : "A draw";
@@ -402,9 +460,14 @@ const IDEA_FOR = new Set(["brilliant", "great", "inaccuracy", "miss", "mistake",
 function reviewTemplate(v, mi) {
   const my = v.line[mi].rec, g = v.r.game, name = g.opening;
   if (my.label === "book") {
+    const now = my.opening || name, before = mi > 1 ? v.line[mi - 1].rec.opening : null, fam = x => String(x || "").split(":")[0];
     const last = my.ply + 1 >= (g.book_plies || 0);
-    return name ? (last ? `${my.san} is the last book move of the ${name}. From here you're on your own.` : `${my.san} is a book move in the ${name}.`)
-      : `${my.san} is a book move.`;
+    const head = !now ? `${my.san} is a book move.`
+      : now === before || (!my.opening && name) ? `${my.san} is a book move in the ${now}.`
+      : !before ? `${my.san} is a book move: the ${now}.`
+      : fam(now) !== fam(before) ? `${my.san} is a book move, changing the opening to the ${now}.`
+      : `${my.san} is a book move, going into the ${now}.`;
+    return last ? `${head} It's your last book move: from here you're on your own.` : head;
   }
   if (my.label === "best") return my.is_best ? `${my.san} is the best move.` : `${my.san} is as good as the top move, ${my.best_san}.`;
   if (my.label === "excellent") return `${my.san} is an excellent move. The top move was ${my.best_san}.`;

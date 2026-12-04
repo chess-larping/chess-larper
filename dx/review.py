@@ -77,10 +77,43 @@ def play_rating(moves, least=6):
     return int(max(100, min(3200, PLAY_A - PLAY_B * math.log(lost))) / 10) * 10
 
 
+_OPENINGS = None
+
+
+def opening_names(moves):
+    """The opening's name after each move, from Lichess's open list of named lines (openings.json, CC0): position -> name.
+    A move that reaches no named position keeps the last name (None until the first one)."""
+    global _OPENINGS
+    if _OPENINGS is None:
+        try:
+            with open(os.path.join(HERE, "openings.json"), encoding="utf-8") as f:
+                _OPENINGS = json.load(f)
+        except (OSError, ValueError):
+            _OPENINGS = {}
+    out, name, miss = [], None, 0
+    for m in moves:
+        try:
+            b = chess.Board(m["fen"])
+            b.push_uci(m["uci"])
+            hit = _OPENINGS.get(" ".join(b.fen().split()[:4]))
+        except ValueError:
+            hit = None
+        miss = 0 if hit else miss + 1
+        name = hit or name
+        out.append(name)
+        if miss > 12:   # long past the opening: stop looking
+            out += [name] * (len(moves) - len(out))
+            break
+    return out
+
+
 def refresh_ratings(r):
-    """Ratings of a stored review from its moves, so reviews made before this rule get it too."""
+    """Ratings (and opening names per move) of a stored review from its moves, so older reviews get them too."""
     if not r or not r.get("stats"):
         return r
+    if r.get("moves") and "opening" not in r["moves"][0]:
+        for m, nm in zip(r["moves"], opening_names(r["moves"])):
+            m["opening"] = nm
     for side, col in (("you", r["you"]), ("opp", "b" if r["you"] == "w" else "w")):
         st = r["stats"].get(side)
         if not st:
