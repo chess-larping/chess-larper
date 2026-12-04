@@ -9,7 +9,7 @@ function startPuzzles() {
   const v = { kind: "puzzle", onClick: puzClick };
   view = v;
   board.enabled = false;
-  v.step = d => puzNav(v, d);
+  v.step = d => v.see && v.rush && v.rush.over ? rushSeeStep(v, d) : puzNav(v, d);
   puzNext(v);
 }
 async function puzNext(v) {
@@ -314,6 +314,7 @@ function rushDrop(v) {
 }
 async function rushStart(v, kind) {
   run++;
+  v.see = null;
   const id = run, rs = rushStore();
   if (rs.live) { rushDrop(v); run++; }
   v.state = "rush-loading";
@@ -413,6 +414,7 @@ function rushMove(v, m) {
 function rushOver(v, why) {
   const R = v.rush;
   if (!R || R.over) return;
+  v.see = null;
   R.over = true;
   run++;
   board.enabled = false;
@@ -428,21 +430,46 @@ function rushOver(v, why) {
     <div class="coachbox"><div class="face" aria-hidden="true">!!</div><div class="bubble"><div class="hd">${esc(why)}</div>
       <div>You scored <b style="font-size:22px">${R.score}</b>${R.score > prev ? `. <span class="lc-best">New best!</span>` : prev ? ` (best ${prev}).` : "."}</div>
       ${top ? `<div class="small">Hardest solved: rated ${top}.</div>` : ""}</div></div>
-    <div class="small">Tap a puzzle to see its solution.</div>
+    <div class="small">Tap a puzzle to step through its solution (← → keys).</div>
     <div class="rush-log">${R.log.map((l, i) => `<button class="chip" data-g="rush-see" data-i="${i}" style="${l.ok ? "" : "background:#ca3431;color:#fff"}">${l.ok ? "✓" : "✕"} ${l.r}</button>`).join("")}</div>
     <div class="rv-foot"><button class="btn main big" data-g="rush-go" data-k="${R.kind}">Play again</button><button class="btn" data-g="pz-tab" data-t="rush">Other modes</button></div>`;
 }
 function rushSee(v, i) {
   const l = v.rush.log[i], p = l.p;
   const start = new Pos(p.fen), setup = start.find(p.setup), pos = start.play(setup);
-  let t = pos;
-  const sans = p.solution.map(u => { const m = t.find(u); const s = t.san(m); t = t.play(m); return s; });
-  const first = pos.find(p.solution[0]);
+  const line = [{ pos, m: setup }];
+  for (const u of p.solution) {
+    const t = line[line.length - 1].pos, m = t.find(u);
+    if (!m) break;
+    line.push({ pos: t.play(m), m, san: t.san(m) });
+  }
+  v.see = { i, l, p, line, k: 0, you: pos.white };
   board.flip(pos.white);
-  board.set(pos, { last: [setup.from, setup.to], arrows: [[first.from, first.to, "g"]] });
+  panel.querySelectorAll("[data-g=rush-see]").forEach(c => c.classList.toggle("on", +c.dataset.i === i));
+  rushSeePaint(v);
+}
+function rushSeeStep(v, d) {
+  const S = v.see;
+  if (!S) return;
+  S.k = Math.max(0, Math.min(S.line.length - 1, S.k + d));
+  rushSeePaint(v);
+}
+function rushSeePaint(v) {
+  const S = v.see, it = S.line[S.k], nx = S.line[S.k + 1];
+  const yours = k => (k % 2 === 0);
+  board.set(it.pos, { last: [it.m.from, it.m.to], arrows: nx ? [[nx.m.from, nx.m.to, yours(S.k) ? "g" : "r"]] : [],
+    badge: S.k && yours(S.k - 1) ? { s: it.m.to, kind: S.k === S.line.length - 1 ? "best" : "good", text: "✓" } : null });
+  const moves = S.line.slice(1).map((x, j) => {
+    const num = j % 2 === 0 ? `<span class="small">${j / 2 + 1}.</span> ` : "";
+    return `${num}<button class="textbtn mono" data-g="rush-step" data-k="${j + 1}" style="${j + 1 === S.k ? "font-weight:700;text-decoration:underline" : ""}${yours(j) ? "" : ";opacity:.75"}">${esc(x.san)}</button>`;
+  }).join(" ");
   const b = panel.querySelector(".bubble");
-  if (b) b.innerHTML = `<div class="hd">Puzzle rated ${p.rating}: ${l.ok ? "solved" : "missed"}</div><div class="mono">${esc(sans.join(" "))}</div>
-    ${p.game && p.game.url ? `<div class="small"><a href="${esc(p.game.url)}" target="_blank" rel="noopener">The game on Lichess ↗</a></div>` : ""}`;
+  if (b) b.innerHTML = `<div class="hd">Puzzle rated ${S.p.rating}: ${S.l.ok ? "solved" : "missed"}</div>
+    <div style="margin:4px 0">${moves}</div>
+    <div class="row" style="gap:6px;align-items:center"><button class="btn" data-g="rush-step" data-d="-1" ${S.k ? "" : "disabled"}>‹</button>
+      <button class="btn" data-g="rush-step" data-d="1" ${nx ? "" : "disabled"}>›</button>
+      <span class="small">${nx ? `Move ${S.k + 1} of ${S.line.length - 1}${yours(S.k) ? ": your move" : ": their reply"}` : "End of the solution"} · ← → to step</span></div>
+    ${S.p.game && S.p.game.url ? `<div class="small"><a href="${esc(S.p.game.url)}" target="_blank" rel="noopener">The game on Lichess ↗</a></div>` : ""}`;
 }
 function puzClick(b) {
   const g = b.dataset.g, v = view;
@@ -453,6 +480,7 @@ function puzClick(b) {
   else if (g === "rush-drop") rushDrop(v);
   else if (g === "rush-end") rushOver(v, "Run ended.");
   else if (g === "rush-see") rushSee(v, +b.dataset.i);
+  else if (g === "rush-step") { if (v.see) { if (b.dataset.k) { v.see.k = +b.dataset.k; rushSeePaint(v); } else rushSeeStep(v, +b.dataset.d); } }
   else if (g === "pz-tab") { ps.tab = b.dataset.t; save(); puzNext(v); }
   else if (g === "pz-next") puzNext(v);
   else if (g === "pz-hint") {

@@ -270,6 +270,10 @@ def next_puzzle(user, mode, rating, seen, done=None, rng=random):
     return rng.choice(c)
 
 
+RUSH_THEMES = ["fork", "pin", "skewer", "discoveredAttack", "doubleCheck", "hangingPiece", "trappedPiece", "deflection",
+               "attraction", "sacrifice", "mateIn1", "mateIn2", "mateIn3", "backRankMate", "short", "crushing", "advantage",
+               "kingsideAttack", "queensideAttack", "middlegame", "endgame", "opening", "defensiveMove", "quietMove", "xRayAttack",
+               "intermezzo", "clearance", "interference", "capturingDefender", "exposedKing", "promotion", "advancedPawn", "mix"]
 RUSH_BANDS = [(500, 900, "easiest"), (900, 1250, "easier"), (1250, 1650, "normal"), (1650, 1900, "harder"), (1900, 2600, "hardest")]
 
 
@@ -277,14 +281,26 @@ def rush_set(seen, n=70, rng=random):
     """Puzzle Rush: n Lichess puzzles of rising difficulty, starting easy (about 600) and climbing ~30 a puzzle, faster later.
     Short ones only (at most 3 of your moves), like a rush should be."""
     seen = set(seen or [])
-    for lo, hi, diff in RUSH_BANDS:      # make sure every difficulty band has puzzles before the first rush
+    # Lichess gives anonymous visitors the same batch every time, so asking again adds nothing: a band short of puzzles you
+    # haven't seen gets a batch of a random theme instead (each theme is a different set), all bands at once.
+    def short_of(lo, hi):
         with POOL.lock:
-            have = sum(1 for p in POOL.items.values() if lo <= p["rating"] < hi)
-        if have < 40:
-            try:
-                POOL.fetch(diff)
-            except Exception as e:
-                print(f"Lichess puzzles: {type(e).__name__}: {e}", flush=True)
+            return sum(1 for p in POOL.items.values() if lo <= p["rating"] < hi and p["id"] not in seen and len(p["solution"]) <= 6) < 30
+
+    def top_up(diff, angle):
+        try:
+            POOL.fetch(diff, angle)
+        except Exception as e:
+            print(f"Lichess puzzles ({angle}/{diff}): {type(e).__name__}: {e}", flush=True)
+    for _ in range(2):
+        need = [(diff, rng.choice(RUSH_THEMES)) for lo, hi, diff in RUSH_BANDS if short_of(lo, hi)]
+        if not need:
+            break
+        ts = [threading.Thread(target=top_up, args=a, daemon=True) for a in need]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join(30)
     with POOL.lock:
         pool = [p for p in POOL.items.values() if len(p["solution"]) <= 6]
     fresh = [p for p in pool if p["id"] not in seen] or pool
