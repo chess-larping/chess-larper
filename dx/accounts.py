@@ -1,7 +1,7 @@
 """Optional accounts: a name and password, so your progress (puzzle rating, opening practice, settings, chess.com
 username) follows you to any device. The Groq key is never part of it: it stays in each browser.
 
-Stored in data/accounts.json: passwords as salted PBKDF2 hashes, sessions as hashes of random tokens (the token itself
+Stored in data/accounts.json on a PC, or one Redis key per account and per sign-in on the website: passwords as salted PBKDF2 hashes, sessions as hashes of random tokens (the token itself
 only lives in the visitor's cookie)."""
 import hashlib
 import hmac
@@ -27,11 +27,17 @@ NO_STORAGE = ("Accounts aren't set up on this site yet: its database isn't conne
               "(Owner: connect Upstash Redis under Storage in Vercel, then redeploy.)")
 
 
-def _load():
+# Storage. On the website (Redis) every account is its own key "user:<name>" and every sign-in its own key
+# "session:<id>" that expires by itself, so two requests at once can never undo each other's changes (they used to share
+# one "accounts" key, and a sign-in or progress save could write back an old copy without a newer account).
+# On a PC it's one file, guarded by LOCK (one server process).
+
+def _check_storage():
     if os.environ.get("VERCEL") and not kv.enabled():
         raise ValueError(NO_STORAGE)   # /tmp is wiped and not shared between servers: an account there would vanish
-    if kv.enabled():
-        return kv.get_json("accounts") or {"users": {}, "sessions": {}}
+
+
+def _load():
     try:
         with open(FILE, encoding="utf-8") as f:
             return json.load(f)
@@ -40,14 +46,86 @@ def _load():
 
 
 def _save(db):
-    if kv.enabled():
-        kv.set_json("accounts", db)
-        return
     os.makedirs(os.path.dirname(FILE), exist_ok=True)
     tmp = FILE + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(db, f)
     os.replace(tmp, FILE)
+
+
+def _legacy():
+    """The old shared "accounts" key on the website, read once to move accounts out of it."""
+    return kv.get_json("accounts") or {"users": {}, "sessions": {}}
+
+
+def get_user(key):
+    _check_storage()
+    if not kv.enabled():
+        return _load()["users"].get(key)
+    u = kv.get_json(f"user:{key}")
+    if u is None:
+        u = _legacy()["users"].get(key)
+        if u:
+            kv.cmd("SET", f"user:{key}", json.dumps(u), "NX")   # move it out; NX keeps a newer copy if one appeared
+            u = kv.get_json(f"user:{key}")
+    return u
+
+
+def put_user(u, new=False):
+    """Save an account. With new=True it fails (returns False) if the name is taken."""
+    _check_storage()
+    key = u["name"].lower()
+    if kv.enabled():
+        if new and (get_user(key) is not None):
+            return False
+        return kv.cmd("SET", f"user:{key}", json.dumps(u), *(["NX"] if new else [])) is not None
+    with LOCK:
+        db = _load()
+        if new and key in db["users"]:
+            return False
+        db["users"][key] = u
+        _save(db)
+    return True
+
+
+def _get_session(tid):
+    if kv.enabled():
+        s = kv.get_json(f"session:{tid}")
+        if s is None:
+            s = _legacy()["sessions"].get(tid)
+            if s and s["t"] > time.time() - SESSION_DAYS * 86400:
+                _put_session(tid, s)
+            else:
+                s = None
+        return s
+    return _load()["sessions"].get(tid)
+
+
+def _put_session(tid, s):
+    if kv.enabled():
+        left = int(s["t"] + SESSION_DAYS * 86400 - time.time())
+        kv.cmd("SET", f"session:{tid}", json.dumps(s), "EX", max(left, 60))
+        return
+    with LOCK:
+        db = _load()
+        db["sessions"][tid] = s
+        old = time.time() - SESSION_DAYS * 86400   # forget sessions older than a year
+        db["sessions"] = {k: v for k, v in db["sessions"].items() if v["t"] > old}
+        _save(db)
+
+
+def _drop_session(tid):
+    if kv.enabled():
+        kv.delete(f"session:{tid}")
+        legacy = _legacy()
+        if tid in legacy["sessions"]:   # don't let an old copy bring it back
+            legacy["sessions"].pop(tid)
+            kv.set_json("accounts", legacy)
+        return
+    with LOCK:
+        db = _load()
+        db["sessions"].pop(tid, None)
+        _save(db)
 
 
 def _hash(pw, salt):
@@ -58,12 +136,9 @@ def _token_id(token):
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
-def _new_session(db, name):
+def _new_session(name):
     token = secrets.token_urlsafe(32)
-    db["sessions"][_token_id(token)] = {"user": name, "t": time.time()}
-    # forget sessions older than a year
-    old = time.time() - SESSION_DAYS * 86400
-    db["sessions"] = {k: s for k, s in db["sessions"].items() if s["t"] > old}
+    _put_session(_token_id(token), {"user": name, "t": time.time()})
     return token
 
 
@@ -81,60 +156,48 @@ def register(name, password):
         raise ValueError("Pick a name of 3 to 24 letters, digits, _ or -.")
     if len(password) < 6:
         raise ValueError("Use a password of at least 6 characters.")
-    with LOCK:
-        db = _load()
-        if name.lower() in db["users"]:
-            raise ValueError("That name is taken.")
-        salt = secrets.token_hex(16)
-        db["users"][name.lower()] = {"name": name, "salt": salt, "hash": _hash(password, salt), "created": time.time(), "state": None, "state_t": 0}
-        token = _new_session(db, name.lower())
-        _save(db)
-    return token, public(db["users"][name.lower()])
+    salt = secrets.token_hex(16)
+    u = {"name": name, "salt": salt, "hash": _hash(password, salt), "created": time.time(), "state": None, "state_t": 0}
+    if not put_user(u, new=True):
+        raise ValueError("That name is taken.")
+    return _new_session(name.lower()), public(u)
 
 
 def login(name, password, ip):
     _throttle(ip)
-    with LOCK:
-        db = _load()
-        u = db["users"].get(str(name or "").strip().lower())
-        if not u or not hmac.compare_digest(_hash(str(password or ""), u["salt"]), u["hash"]):
-            _attempts.setdefault(ip, []).append(time.time())
-            raise ValueError("Wrong name or password.")
-        token = _new_session(db, u["name"].lower())
-        _save(db)
-    return token, public(u)
+    u = get_user(str(name or "").strip().lower())
+    if not u or not hmac.compare_digest(_hash(str(password or ""), u["salt"]), u["hash"]):
+        _attempts.setdefault(ip, []).append(time.time())
+        raise ValueError("Wrong name or password.")
+    return _new_session(u["name"].lower()), public(u)
 
 
 def logout(token):
-    if not token:
-        return
-    with LOCK:
-        db = _load()
-        db["sessions"].pop(_token_id(token), None)
-        _save(db)
+    if token:
+        _check_storage()
+        _drop_session(_token_id(token))
 
 
 def who(token):
     """The account behind a session cookie, or None."""
     if not token:
         return None
-    db = _load()
-    s = db["sessions"].get(_token_id(token))
-    return db["users"].get(s["user"]) if s else None
+    _check_storage()
+    s = _get_session(_token_id(token))
+    return get_user(s["user"]) if s else None
 
 
 def save_state(token, state, t):
     raw = json.dumps(state)
     if len(raw) > MAX_STATE:
         raise ValueError("Too much data to save.")
-    with LOCK:
-        db = _load()
-        s = db["sessions"].get(_token_id(token or ""))
-        if not s:
-            raise ValueError("Not signed in.")
-        u = db["users"][s["user"]]
-        u["state"], u["state_t"] = state, float(t or time.time())
-        _save(db)
+    u = who(token or "")
+    if not u:
+        raise ValueError("Not signed in.")
+    # Only this account's own key is written, so nothing else can be lost. (Two of your own devices saving in the same
+    # moment: the last one wins, as before.)
+    u["state"], u["state_t"] = state, float(t or time.time())
+    put_user(u)
     return {"saved": u["state_t"]}
 
 
