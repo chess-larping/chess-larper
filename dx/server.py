@@ -248,7 +248,8 @@ def create_app(args):
     def report(d):
         user = chesscom.clean_user(d.get("user"))
         current = d.get("current")
-        return deep.report(user, d.get("ids") or None, d.get("target"), int(current) if current else None)
+        target = int(d["target"]) if d.get("target") else None
+        return deep.saved_report(user, d.get("ids") or None, target, int(current) if current else None)
 
     @app.post("/api/repertoire")
     @guarded

@@ -479,6 +479,7 @@ def store(user, gid, r):
         u = chesscom.clean_user(user)
         kv.set_json(f"review:{u}:{gid}", r)
         kv.add(f"reviews:{u}", gid)
+        kv.cmd("SET", f"reviews_t:{u}", str(time.time()))   # tells the saved report that it is out of date
         return
     p = path_for(user, gid)
     os.makedirs(os.path.dirname(p), exist_ok=True)
@@ -620,6 +621,46 @@ def area_moves(r):
         "converting": {m["ply"] for m in mine_ if peak is not None and m["ply"] >= peak and m["wp_best"] >= 70 and m["loss"] > 5},
         "openings": {m["ply"] for m in mine_ if m["ply"] < 20 and m["label"] != "book" and m["loss"] > 5},
     }
+
+
+REPORT_VERSION = 2   # bump when the report's rules change, so saved reports are rebuilt
+
+
+def _reviews_stamp(user):
+    """Changes whenever a review is added or redone: (number of reviews, time of the latest one)."""
+    u = chesscom.clean_user(user)
+    if kv.enabled():
+        return [len(kv.members(f"reviews:{u}")), kv.cmd("GET", f"reviews_t:{u}") or ""]
+    folder = os.path.join(CACHE, u)
+    if not os.path.isdir(folder):
+        return [0, 0]
+    files = [os.path.join(folder, f) for f in os.listdir(folder) if f.endswith(".json")]
+    return [len(files), max((os.path.getmtime(f) for f in files), default=0)]
+
+
+def saved_report(user, games=None, target=None, current=None):
+    """The report, rebuilt only when your reviews, goal or rating changed; otherwise the saved copy (it loads every
+    review to build, so this saves a lot of work, and the database's request quota on the website)."""
+    u = chesscom.clean_user(user)
+    sig = json.dumps([REPORT_VERSION, VERSION, sorted(games or []), target, current, _reviews_stamp(u)])
+    key = f"report:{u}"
+    path = os.path.join(CACHE, "_reports", f"{u}.json")
+    try:
+        old = kv.get_json(key) if kv.enabled() else json.load(open(path, encoding="utf-8"))
+    except (OSError, ValueError):
+        old = None
+    if old and old.get("sig") == sig:
+        return dict(old["report"], saved=True)
+    rep = report(u, games, target, current)
+    try:
+        if kv.enabled():
+            kv.set_json(key, {"sig": sig, "report": rep})
+        else:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            chesscom.write_json(path, {"sig": sig, "report": rep})
+    except Exception:   # saving is only a shortcut
+        pass
+    return rep
 
 
 def report(user, games=None, target=None, current=None):
