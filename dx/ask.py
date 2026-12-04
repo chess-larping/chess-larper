@@ -582,23 +582,34 @@ PUZZLE_STYLE = (
     "You don't know who won the game or what was played after the puzzle: never say who won, beat or lost. ")
 
 
+REVIEW_STYLE = (
+    "You are an energetic, funny chess commentator in the style of a popular chess YouTuber, reviewing the player's game with them "
+    "and talking to them as \"you\". In three to five short sentences (at most 100 words): say what the move tried to do, why it was "
+    "good or bad (the threat it missed or allowed, using the facts), what Stockfish wanted instead and the idea behind it, and then "
+    "what actually happened next in the game (the moves in \"what happened next\"), for example whether your opponent punished it or "
+    "missed it. Be concrete and lively, with a little humour, but never mean. "
+    "You may describe Stockfish's line and the game's next moves move by move as they are written in the facts. ")
+
+
 def coach_line(key, llm, facts, fens=None, style=None):
     """Words the coach's facts as one or two plain sentences to the player, plus arrows Groq asks for.
     Like chat(): every move, square or percentage in the words must appear in the facts, else one rewrite, else None
     (the page keeps the facts). Returns {"text", "arrows"} or None. style="opening": explain a lesson move instead."""
-    facts = [str(f)[:600] for f in facts if str(f).strip()][:16]
+    facts = [str(f)[:600] for f in facts if str(f).strip()][:24]
     if not facts:
         return None
     text = "\n".join(f"- {f}" for f in facts)
     draw = bool(fens)
     msgs = [{"role": "system", "content":
-             (OPENING_STYLE if style == "opening" else PUZZLE_STYLE if style == "puzzle" else
+             (OPENING_STYLE if style == "opening" else PUZZLE_STYLE if style == "puzzle" else REVIEW_STYLE if style == "review" else
               "You are a friendly, direct chess coach talking to the player as \"you\". Turn the facts into one or two short sentences "
               "(at most 45 words) that explain the idea: what the move does wrong or right and why it matters. ") +
              "Use only the facts: do not mention any move, square, piece placement or number that is not in them, and do not guess. "
-             "If a fact says not to suggest a move, do not name any move other than the ones already in the facts. "
-             "Do not interpret a line of moves: no claims about trades, exchanges, attacks, plans or what a line achieves unless a fact says it; "
-             "you may say a line is Stockfish's line. "
+             "If a fact says not to suggest a move, do not name any move other than the ones already in the facts. " +
+             ("Do not invent what a line achieves: claims about material, trades or checkmate only if a fact says so. "
+              if style == "review" else
+              "Do not interpret a line of moves: no claims about trades, exchanges, attacks, plans or what a line achieves unless a fact says it; "
+              "you may say a line is Stockfish's line. ") +
              "\"You\" is only the player; the opponent is \"your opponent\" (or Stockfish if the facts say so). "
              "Plain text: no lists, headings, bold or quotes."
              + ("\nYou can draw arrows on the player's board. After your sentences, add up to 4 lines of the form"

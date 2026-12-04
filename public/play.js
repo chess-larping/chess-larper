@@ -361,7 +361,7 @@ async function coachSay(el, facts, keep, opts = {}) {
   }
   let d;
   try {
-    d = await api("/api/coach/say", { facts, fens: opts.fens || [board.pos.fen()], model: ($("askModel") && $("askModel").value) || null });
+    d = await api("/api/coach/say", { facts, fens: opts.fens || [board.pos.fen()], style: opts.style || null, model: ($("askModel") && $("askModel").value) || null });
     if (opts.cache && d && d.text) SAY_CACHE.set(opts.cache, d);
   } catch (e) { d = null; }
   if (id !== run || el.dataset.say !== tag || !el.isConnected) return;

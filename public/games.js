@@ -218,6 +218,7 @@ async function startReview() {
   if (view !== v) return;
   v.r = r;
   v.you = r.you === "w";
+  labelStyle(r);
   v.line = [{ pos: new Pos(r.moves.length ? r.moves[0].fen : undefined) }];
   for (const rec of r.moves) {
     const p = v.line[v.line.length - 1].pos, m = p.find(rec.uci);
@@ -228,6 +229,25 @@ async function startReview() {
   v.step = d => v.goTo(v.cur + d);
   board.flip(v.you);
   reviewShow(v);
+}
+const LABEL_STYLES = { chesscom: "Chess.com style", stockfish: "Stockfish (plain)" };
+function labelStyle(r) {
+  const style = CC().labels === "stockfish" ? "stockfish" : "chesscom";
+  for (const m of r.moves) {
+    if (m.label0 == null) m.label0 = m.label;
+    m.label = style === "chesscom" || m.label0 === "book" ? m.label0
+      : m.loss > 15 ? "blunder" : m.loss > 10 ? "mistake" : m.loss > 5 ? "inaccuracy" : m.is_best ? "best" : "good";
+  }
+  for (const [side, col] of [["you", r.you], ["opp", r.you === "w" ? "b" : "w"]]) {
+    const c = Object.fromEntries(ORDER.map(k => [k, 0]));
+    for (const m of r.moves) if (m.color === col) c[m.label]++;
+    r.stats[side].counts = c;
+  }
+  r.labelStyle = style;
+}
+function labelPicker(r) {
+  return `<div class="row small" style="align-items:center;gap:6px;margin:2px 0 6px">Labels:
+    ${Object.entries(LABEL_STYLES).map(([k, t]) => `<button class="btn${r.labelStyle === k ? " main" : ""}" style="padding:3px 10px" data-g="labels-${k}">${t}</button>`).join("")}</div>`;
 }
 function myLast(v) {
   for (let i = v.cur; i > 0; i--) if ((v.line[i].rec.color === "w") === v.you) return i;
@@ -300,6 +320,7 @@ function reviewShow(v) {
         <div class="acc-row"><span class="pl"><span class="av w">${esc(g.white[0].toUpperCase())}</span>${esc(g.white)}</span><span class="small">Players</span><span class="pl"><span class="av b">${esc(g.black[0].toUpperCase())}</span>${esc(g.black)}</span></div>
         <div class="acc-row"><span class="accb w">${pc1(wSt.accuracy)}</span><span class="small">Accuracy</span><span class="accb b">${pc1(bSt.accuracy)}</span></div>
         <div class="sep"></div>
+        ${labelPicker(r)}
         ${classTable(v)}
         <div class="sep"></div>
         <div class="acc-row"><span class="gr">${wSt.rating ?? "–"}</span><span class="small" title="A rough estimate from average centipawn loss">Game Rating</span><span class="gr">${bSt.rating ?? "–"}</span></div>
@@ -343,13 +364,27 @@ function reviewSay(v, mi, my, rec) {
   if (!my.is_best && my.label !== "book") facts.push(`Instead of ${my.san}, the player's best move was ${my.best_san} (Stockfish's choice for the player, not a reply). Stockfish's line: ${my.best_line}.`);
   else if (my.label !== "book") facts.push(`${my.san} was Stockfish's top move.`);
   facts.push(...(my.why || []));
-  if (rec && rec !== my) facts.push(`The opponent answered ${rec.san}, which ${SAY[rec.label]}.`);
+  const ev = cp => cp >= 9000 ? "White is mating" : cp <= -9000 ? "Black is mating" : `${cp >= 0 ? "+" : ""}${(cp / 100).toFixed(1)} (${cp >= 0 ? "White" : "Black"} better)`;
+  const before = mi > 1 ? v.line[mi - 1].rec.white_cp : 30;
+  facts.push(`Evaluation before the move: ${ev(before)}; after it: ${ev(my.white_cp)}.`);
+  const next = [];
+  for (let i = mi + 1; i < v.line.length && next.length < 6; i++) {
+    const r = v.line[i].rec, mine = (r.color === "w") === v.you;
+    next.push(`${moveNo(r.ply)} ${r.san} (${mine ? "the player" : "the opponent"}: ${LABEL[r.label][1].toLowerCase()})`);
+  }
+  if (next.length) {
+    const end = v.line[Math.min(v.line.length - 1, mi + next.length)].rec;
+    facts.push(`What happened next in the game: ${next.join(", ")}. Evaluation after these moves: ${ev(end.white_cp)}.`);
+    const slip = v.line.slice(mi + 1, mi + 1 + next.length).map(x => x.rec).find(r => (r.color === "w") !== v.you && BADMOVE.has(r.label));
+    if (BADMOVE.has(my.label)) facts.push(slip ? `The opponent did not punish it at once: ${slip.san} ${SAY[slip.label]}.` : "The opponent's next moves were accurate.");
+  } else facts.push(`This was the last move of the game (${v.r.game.how || "the game ended"}).`);
   coachSay(panel.querySelector(".bubble"), facts, null,
-    { fens: [v.line[mi - 1].pos.fen(), v.line[mi].pos.fen()], cache: `rv:${v.r.game.id}:${mi}:${v.cur}`, delay: 350 });
+    { fens: [v.line[mi - 1].pos.fen(), v.line[mi].pos.fen()], cache: `rv2:${v.r.game.id}:${mi}:${v.cur}:${v.r.labelStyle}`, delay: 350, style: "review" });
 }
 function classTable(v) {
   const s = v.r.stats, w = v.you ? s.you : s.opp, b = v.you ? s.opp : s.you;
-  return `<table class="cls-tbl"><tbody>${ORDER.map(k => `<tr><td class="c lc-${k}">${w.counts[k]}</td>
+  const keys = v.r.labelStyle === "stockfish" ? ["best", "good", "book", "inaccuracy", "mistake", "blunder"] : ORDER;
+  return `<table class="cls-tbl"><tbody>${keys.map(k => `<tr><td class="c lc-${k}">${w.counts[k]}</td>
     <td class="mid">${lbl(k)}<span style="min-width:84px">${LABEL[k][1]}</span></td><td class="c lc-${k}">${b.counts[k]}</td></tr>`).join("")}</tbody></table>`;
 }
 function gameSheet(v) {
@@ -438,6 +473,7 @@ function reviewClick(b) {
     else startWhatIf(v);
   }
   else if (g === "toanalysis") openAnalysis(v.line[0].pos.fen(), v.line.slice(1).map(x => uciOf(x.m)), v.cur);
+  else if (g.startsWith("labels-")) { CC().labels = g.slice(7); save(); labelStyle(v.r); reviewShow(v); }
   else if (g === "start") { v.page = "moves"; v.goTo(Math.max(1, v.cur)); }
   else if (g === "summary") { v.page = "summary"; v.cur = 0; reviewShow(v); }
   else if (g === "practise") { const rec = v.line[myLast(v)].rec; G.pick = { game: v.r.game.id, ply: rec.ply }; CC().drillKind = "fix"; save(); setMode("drills"); }
