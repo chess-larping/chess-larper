@@ -512,7 +512,8 @@ def store(user, gid, r):
         u = chesscom.clean_user(user)
         kv.set_json(f"review:{u}:{gid}", r)
         kv.add(f"reviews:{u}", gid)
-        kv.cmd("SET", f"reviews_t:{u}", str(time.time()))   # tells the saved report that it is out of date
+        if not str(gid).startswith(("play-", "pgn-")):   # only games the report counts make it out of date
+            kv.cmd("SET", f"reviews_t:{u}", str(time.time()))
         return
     p = path_for(user, gid)
     os.makedirs(os.path.dirname(p), exist_ok=True)
@@ -663,11 +664,11 @@ def _reviews_stamp(user):
     """Changes whenever a review is added or redone: (number of reviews, time of the latest one)."""
     u = chesscom.clean_user(user)
     if kv.enabled():
-        return [len(kv.members(f"reviews:{u}")), kv.cmd("GET", f"reviews_t:{u}") or ""]
+        return [len([g for g in kv.members(f"reviews:{u}") if not g.startswith(("play-", "pgn-"))]), kv.cmd("GET", f"reviews_t:{u}") or ""]
     folder = os.path.join(CACHE, u)
     if not os.path.isdir(folder):
         return [0, 0]
-    files = [os.path.join(folder, f) for f in os.listdir(folder) if f.endswith(".json")]
+    files = [os.path.join(folder, f) for f in os.listdir(folder) if f.endswith(".json") and not f.startswith(("play-", "pgn-"))]
     return [len(files), max((os.path.getmtime(f) for f in files), default=0)]
 
 

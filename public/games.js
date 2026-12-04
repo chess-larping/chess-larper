@@ -214,13 +214,19 @@ async function lookPaint(u) {
 }
 async function lookReview(user, id, say) {
   const deep = !!CC().deep;
-  say("Stockfish is reviewing it…");
-  let s = await api("/api/analyse", { user, ids: [id], deep }), fails = 0;
+  say("Stockfish is reviewing it… (a game takes about a minute)");
+  const ask = async () => {
+    for (let f = 0; ; f++) {
+      try { return await api("/api/analyse", { user, ids: [id], deep }); }
+      catch (e) { if (f >= 3) throw e; say("Still reviewing… (the server needed another go)"); await new Promise(r => setTimeout(r, 1500)); }
+    }
+  };
+  let s = await ask();
   for (let k = 0; k < 60; k++) {
     if (s.inline) {
       if (!s.current && !(s.queued || []).length) break;
       if (s.current) say(`Stockfish is reviewing it… ${Math.round(100 * s.current.done / Math.max(1, s.current.total))}%`);
-      try { s = await api("/api/analyse", { user, ids: [id], deep }); fails = 0; } catch (e) { if (++fails >= 3) throw e; }
+      s = await ask();
       continue;
     }
     if (s.errors && s.errors[id]) throw new Error(s.errors[id]);
@@ -856,8 +862,15 @@ function startReport() {
   loadReport();
   pollStatus();
 }
+const REPORT_LS = "dx.report";
+function reportKey() { const cc = CC(); return `${String(cc.user).toLowerCase()}|${cc.target}|${cc.tc}`; }
 async function loadReport() {
   const cc = CC();
+  let shown = null;
+  try {
+    const c = JSON.parse(localStorage.getItem(REPORT_LS) || "null");
+    if (c && c.key === reportKey()) { shown = JSON.stringify(c.rep); if (view.kind === "report") paintReport(c.rep); }
+  } catch (e) {}
   try {
     if (!G.games || G.user !== cc.user.toLowerCase()) {
       const d = await api("/api/games", { user: cc.user, limit: 60 });
@@ -865,8 +878,10 @@ async function loadReport() {
     }
     const current = (G.ratings[cc.tc] || {}).now || null;
     const rep = await api("/api/report", { user: cc.user, target: cc.target, current });
-    if (view.kind === "report") paintReport(rep);
-  } catch (e) { if ($("report")) $("report").innerHTML = `<div class="msg bad">${esc(e.message)}</div>`; }
+    delete rep.saved;
+    try { localStorage.setItem(REPORT_LS, JSON.stringify({ key: reportKey(), rep })); } catch (e) {}
+    if (view.kind === "report" && JSON.stringify(rep) !== shown) paintReport(rep);
+  } catch (e) { if (!shown && $("report")) $("report").innerHTML = `<div class="msg bad">${esc(e.message)}</div>`; }
 }
 function today() { const d = new Date(); return `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`; }
 function daily() {
