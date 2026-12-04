@@ -391,10 +391,18 @@ def explain(board, m, after, refutation, best_m, best_line):
 
 
 class Unfinished(Exception):
-    """Out of time in this request; `evals` holds the positions done so far (see save_partial)."""
-    def __init__(self, evals, total):
+    """Out of time in this request; `evals` holds the positions done so far (see save_partial), `cps` their evaluations
+    from White's side (for the graph the page draws while it waits)."""
+    def __init__(self, evals, total, cps=None):
         super().__init__(f"{len(evals)}/{total} positions")
-        self.evals, self.total = evals, total
+        self.evals, self.total, self.cps = evals, total, cps or []
+
+
+def _white_cp(b, ev):
+    """One position's evaluation from White's side: Stockfish's best line, or the result when the game is over there."""
+    if not ev:
+        return (-MATE if b.turn == chess.WHITE else MATE) if b.is_checkmate() else 0
+    return ev[0][1] if b.turn == chess.WHITE else -ev[0][1]
 
 
 def _ev_out(ev):
@@ -449,16 +457,17 @@ def analyse_game(summary, depth="quick", progress=None, deadline=None, done=None
     plies, final = plies_of(summary["pgn"])
     n = len(plies)
     evals = [_ev_in(e) for e in (done or [])][:n + 1]   # for every position, (lines) from the mover's view
+    board_at = lambda i: plies[i]["board"] if i < n else final
     for i in range(len(evals), n + 1):
         if deadline and time.time() > deadline:
-            raise Unfinished(evals, n + 1)
-        b = plies[i]["board"] if i < n else final
+            raise Unfinished(evals, n + 1, [_white_cp(board_at(k), e) for k, e in enumerate(evals)])
+        b = board_at(i)
         if b.is_game_over():
             evals.append(None)
         else:
             evals.append(ENGINE.lines(b, nodes, multipv=2))
         if progress:
-            progress(i + 1, n + 1)
+            progress(i + 1, n + 1, _white_cp(b, evals[i]))
 
     base, inc = parse_tc(summary.get("time_control"))
     you = chess.WHITE if summary["you_white"] else chess.BLACK
@@ -677,6 +686,7 @@ class Queue:
         self.inline = False                # serverless: no thread, the request does the work (inline_run)
 
     def inline_run(self, user, summaries, depth="quick", budget=None):
+        # budget: seconds this request may spend (a short one hands back the graph sooner, for the live review page)
         """Review the first game that needs it within this request; the rest come back as `queued` for the page to resend."""
         import time as _t
         budget = budget or float(os.environ.get("REVIEW_BUDGET") or 40)
@@ -692,7 +702,7 @@ class Queue:
                 r = analyse_game(s, depth, deadline=t0 + budget, done=load_partial(user, s["id"], depth))
             except Unfinished as u:   # carry on in the next request, from where this one stopped
                 save_partial(user, s["id"], depth, u.evals)
-                current = {"id": s["id"], "done": len(u.evals), "total": u.total, "depth": depth}
+                current = {"id": s["id"], "done": len(u.evals), "total": u.total, "depth": depth, "cps": u.cps}
                 break
             except Exception as e:
                 self.errors[s["id"]] = f"{type(e).__name__}: {e}"
@@ -730,10 +740,11 @@ class Queue:
                     self.current = None
                     return
                 user, s, depth = self.jobs.pop(0)
-                self.current = {"id": s["id"], "done": 0, "total": 1, "depth": depth}
+                self.current = {"id": s["id"], "done": 0, "total": 1, "depth": depth, "cps": []}
 
-            def prog(done, total):
+            def prog(done, total, cp=None):
                 self.current.update(done=done, total=total)
+                self.current["cps"].append(cp)
             try:
                 store(user, s["id"], analyse_game(s, depth, prog))
             except Exception as e:  # keep the queue going; the game shows the error
@@ -741,7 +752,7 @@ class Queue:
 
     def status(self):
         with self.lock:
-            return {"current": dict(self.current) if self.current else None,
+            return {"current": dict(self.current, cps=list(self.current.get("cps") or [])) if self.current else None,
                     "queued": [s["id"] for _, s, _ in self.jobs], "errors": dict(self.errors)}
 
 

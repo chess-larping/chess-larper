@@ -229,8 +229,22 @@ def create_app(args):
         if len(picked) != len(ids):
             raise ValueError("Some of those games are not in your recent chess.com games.")
         if args.hosted or getattr(args, "inline", False):   # one game per request; the page sends the rest again
-            return deep.QUEUE.inline_run(user, picked, "deep" if d.get("deep") else "quick")
+            budget = max(8.0, min(40.0, float(d.get("budget") or 40)))
+            return deep.QUEUE.inline_run(user, picked, "deep" if d.get("deep") else "quick", budget)
         return {"added": deep.QUEUE.add(user, picked, "deep" if d.get("deep") else "quick"), **deep.QUEUE.status()}
+
+    @app.post("/api/game/pgn")
+    @guarded
+    def game_pgn(d):
+        """One of your recent games' moves, for the page to replay while Stockfish reviews it."""
+        user = chesscom.clean_user(d.get("user"))
+        known = games_seen.get(user) or {g["id"]: g for g in chesscom.recent(user, 100)}
+        games_seen[user] = known
+        g = known.get(str(d.get("id")))
+        if not g:
+            raise ValueError("That game is not in your recent chess.com games.")
+        return {"pgn": g["pgn"], "white": g["white"], "black": g["black"], "white_elo": g["white_elo"], "black_elo": g["black_elo"],
+                "you_white": g["you_white"]}
 
     @app.get("/api/analyse/status")
     def analyse_status():

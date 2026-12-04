@@ -74,7 +74,7 @@ function paintProgress() {
     el.querySelector(".row").innerHTML = tmp.querySelector(".row").innerHTML;
   } else el.innerHTML = html;
 }
-async function analyse(ids, deep) {
+async function analyse(ids, deep, opt = {}) {
   if (!ids.length) return;
   try {
     const n = ids.length;
@@ -84,7 +84,7 @@ async function analyse(ids, deep) {
     G.status = { current: { id: ids[0], done: 0, total: 1 }, queued: ids.slice(1), errors: {} };
     if (view.kind === "games") paintGames();
     paintProgress();
-    let s = await api("/api/analyse", { user: CC().user, ids, deep: !!deep });
+    let s = await api("/api/analyse", { user: CC().user, ids, deep: !!deep, budget: opt.budget });
     let fails = 0;
     if (!s.inline) { clearInterval(G.batchTick); G.batch = null; }
     while (s.inline) {
@@ -100,13 +100,14 @@ async function analyse(ids, deep) {
       Object.assign(B, { done: n - left.length, id: left[0], base: kf, t0: Date.now(), moves: movesOf(left[0]) });
       paintProgress();
       if (!left.length) break;
-      try { s = await api("/api/analyse", { user: CC().user, ids: left, deep: !!deep }); fails = 0; }
+      try { s = await api("/api/analyse", { user: CC().user, ids: left, deep: !!deep, budget: opt.budget }); fails = 0; }
       catch (e) { if (++fails >= 3) throw e; await new Promise(r => setTimeout(r, 1500)); }
     }
-    if (s.inline) { clearInterval(G.batchTick); G.batch = null; G.status = { current: null, queued: [], errors: s.errors }; paintProgress(); return; }
+    if (s.inline) { clearInterval(G.batchTick); G.batch = null; G.status = { current: null, queued: [], errors: s.errors }; paintProgress(); return "done"; }
     G.status = s;
     paintProgress();
     pollStatus();
+    return "queued";
   } catch (e) { clearInterval(G.batchTick); G.batch = null; G.status = null; paintProgress(); alert(e.message); }
 }
 function startGames() {
@@ -248,7 +249,7 @@ function gamesClick(b) {
     G.games = null; G.drills = null;
     loadGames();
   } else if (g === "filter") { cc.filter = b.dataset.tc; save(); paintGames(); }
-  else if (g === "analyse") analyse([b.dataset.id], cc.deep);
+  else if (g === "analyse") liveReview(b.dataset.id);
   else if (g === "analyse-new") analyse(shownGames().filter(x => !x.review).slice(0, 20).map(x => x.id), cc.deep);
   else if (g === "open") openReview(b.dataset.id);
   else if (g === "look-open") openReview(b.dataset.id, b.dataset.u);
@@ -327,12 +328,97 @@ async function reviewPgn(pgn, side, say) {
   delete G.reviews[id];
   return id;
 }
+function liveReview(id) {
+  G.live = { id, done: false, error: null };
+  delete G.reviews[id];
+  analyse([id], CC().deep, { budget: 12 })
+    .then(r => { if (G.live && G.live.id === id) { if (r === "done") G.live.done = true; else if (r === "queued") G.live.queued = true; } });
+  openReview(id);
+}
+const liveDone = L => L.done || G.done.has(L.id) || (L.queued && G.status && !(G.status.current && G.status.current.id === L.id) && !(G.status.queued || []).includes(L.id));
+function pgnSans(pgn) {
+  return String(pgn || "").replace(/^\[.*\]\s*$/gm, "").replace(/\{[^}]*\}/g, " ").replace(/\$\d+/g, " ")
+    .replace(/\d+\.(\.\.)?/g, " ").replace(/(1-0|0-1|1\/2-1\/2|\*)\s*$/, " ").split(/\s+/).filter(Boolean);
+}
+async function startLive(v) {
+  const L = G.live, cc = CC();
+  panel.innerHTML = `<div class="msg">Getting the game…</div>`;
+  let g;
+  try { g = await api("/api/game/pgn", { user: cc.user, id: v.id }); } catch (e) { g = null; }
+  if (view !== v) return;
+  v.line = [{ pos: new Pos() }];
+  for (const tok of pgnSans(g && g.pgn)) {
+    const p = v.line[v.line.length - 1].pos, m = p.fromSan(tok.replace(/^0-0-0$/, "O-O-O").replace(/^0-0$/, "O-O"));
+    if (!m) break;
+    v.line.push({ pos: p.play(m), m, san: p.san(m) });
+  }
+  board.flip(g ? g.you_white : true);
+  const name = (n, e) => `<b>${esc(n || "?")}</b> <span class="small">${e ? `(${e})` : ""}</span>`;
+  panel.innerHTML = `<div class="rv-head"><span class="star">★</span><span>Game Review</span></div>
+    <div class="coachbox"><div class="face" aria-hidden="true">!!</div><div class="bubble">
+      <div class="hd" id="lvHd">Stockfish is reviewing your game…</div>
+      <div class="small">Here's a replay while you wait. Your review opens by itself as soon as it's ready.</div></div></div>
+    ${g ? `<div class="row small" style="justify-content:space-between;margin:8px 0">${name(g.white, g.white_elo)}<span>vs</span>${name(g.black, g.black_elo)}</div>` : ""}
+    <div id="lvGraph"></div>
+    <div class="progress" role="progressbar" style="margin-top:8px"><i id="lvBar" style="width:0%;transition:width .6s linear"></i></div>
+    <div class="row small" style="justify-content:space-between;margin-top:6px"><span id="lvMove"></span><span id="lvPct"></span></div>
+    <div class="rv-foot"><button class="btn" data-mode="games">Back to My Games</button></div>`;
+  v.k = 0; v.hold = 0;
+  const n = v.line.length - 1;
+  const tick = () => {
+    if (view !== v) { clearInterval(v.timer); return; }
+    if (v.k >= n) { if (++v.hold > 4) { v.k = 0; v.hold = 0; } } else v.k++;
+    const it = v.line[v.k];
+    board.set(it.pos, { last: it.m ? [it.m.from, it.m.to] : null });
+    $("lvMove").textContent = v.k ? `${Math.ceil(v.k / 2)}${v.k % 2 ? "." : "..."} ${it.san}` : "Start";
+    const cur = G.status && G.status.current && G.status.current.id === v.id ? G.status.current : null;
+    const cps = (cur && cur.cps) || v.cps || [];
+    if (cps.length > (v.cps || []).length) v.cps = cps.slice();
+    let pct = cur && cur.total > 1 ? cur.done / cur.total : 0;
+    const B = G.batch;
+    if (B && B.id === v.id) {
+      const per = B.moves * estRate() * (B.deep ? 5 : 1), spent = (Date.now() - B.t0) / 1000;
+      pct = Math.max(pct, Math.min(Math.max(B.base, 0.97), B.base + spent / Math.max(1, per)));
+    }
+    $("lvBar").style.width = `${Math.round(100 * pct)}%`;
+    $("lvPct").textContent = `${Math.round(100 * pct)}%`;
+    $("lvGraph").innerHTML = liveGraph(v.cps || [], n, v.k);
+    const err = G.status && G.status.errors && G.status.errors[v.id];
+    if (err) { clearInterval(v.timer); $("lvHd").textContent = `The review failed: ${err}`; G.live = null; return; }
+    if (liveDone(L)) {
+      clearInterval(v.timer);
+      $("lvHd").textContent = "Done! Opening your review…";
+      G.live = null;
+      setTimeout(() => { if (view === v) setMode("review"); }, 600);
+    }
+  };
+  v.timer = setInterval(tick, 650);
+  tick();
+}
+function liveGraph(cps, n, k, H = 110) {
+  const W = 640;
+  if (!n) return "";
+  const x = i => (i / n) * W, y = cp => H * (1 - wpOf(cp) / 100);
+  const pts = cps.slice(0, n + 1).map((cp, i) => [x(i), y(cp == null ? 0 : cp)]);
+  const line = pts.length > 1 ? "M" + pts.map(p => `${p[0].toFixed(1)} ${p[1].toFixed(1)}`).join(" L") : "";
+  const area = pts.length > 1 ? `M0 ${H} ` + pts.map(p => `L${p[0].toFixed(1)} ${p[1].toFixed(1)}`).join(" ") + ` L${pts[pts.length - 1][0].toFixed(1)} ${H} Z` : "";
+  return `<div class="chart" aria-label="Evaluation graph, drawn as Stockfish works">
+    <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" style="height:${H}px;border-radius:6px;box-shadow:0 0 0 1px var(--line)" role="img">
+      <rect width="${W}" height="${H}" fill="#2b312e"/>
+      ${area ? `<path d="${area}" fill="#ecebe0"/>` : ""}
+      <line x1="0" x2="${W}" y1="${H / 2}" y2="${H / 2}" stroke="#8f988f" stroke-width="1" stroke-dasharray="3 4" vector-effect="non-scaling-stroke"/>
+      ${line ? `<path d="${line}" fill="none" stroke="#7d877f" stroke-width="1.5" vector-effect="non-scaling-stroke"/>` : ""}
+      ${pts.length ? `<circle cx="${pts[pts.length - 1][0].toFixed(1)}" cy="${pts[pts.length - 1][1].toFixed(1)}" r="3" fill="var(--brilliant)"/>` : ""}
+      <line x1="${x(k)}" x2="${x(k)}" y1="0" y2="${H}" stroke="var(--brilliant)" stroke-width="2" vector-effect="non-scaling-stroke" opacity=".7"/>
+    </svg></div>`;
+}
 async function startReview() {
   wide(false);
   board.enabled = false;
   const cc = CC(), id = cc.lastReview, who = cc.lastReviewUser || cc.user;
   const v = { kind: "greview", id, cur: 0, onClick: reviewClick };
   view = v;
+  if (id && G.live && G.live.id === id && !liveDone(G.live) && !cc.lastReviewUser) { v.kind = "live"; startLive(v); return; }
   if (!id) {
     board.set(new Pos(), { last: null });
     panel.innerHTML = `<div class="head"><h1>Game Review</h1><p>Pick a game in <button class="textbtn" data-mode="games">My Games</button> and analyse it first.</p></div>`;
