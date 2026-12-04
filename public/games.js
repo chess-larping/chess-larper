@@ -142,9 +142,9 @@ function paintGames() {
   el.innerHTML = `<div class="stats" style="margin-bottom:8px">${rating}</div>
     <div class="tabs" style="margin-bottom:8px">${classes.map(c => `<button class="chip ${c === (cc.filter || "all") ? "on" : ""}" data-g="filter" data-tc="${c}">${c === "all" ? "All games" : esc(c)}</button>`).join("")}</div>
     <div class="card" style="padding:4px 8px;overflow-x:auto"><table class="tbl">
-      <thead><tr><th>Date</th><th></th><th>Opponent</th><th></th><th>Opening</th><th class="num" title="Your accuracy / theirs">Accuracy</th><th class="num" title="A rough rating estimate from your moves in this game">Est. rating</th><th>Errors</th><th></th></tr></thead>
+      <thead><tr><th>Date</th><th></th><th>Opponent</th><th></th><th>Opening</th><th class="num" title="Your accuracy / theirs">Accuracy</th><th class="num" title="A rough estimate from how well you played the moves that mattered in this game (never from anyone's rating)">Est. rating</th><th>Errors</th><th></th></tr></thead>
       <tbody>${rows || `<tr><td colspan="9">No games.</td></tr>`}</tbody></table></div>
-    <p class="foot">Accuracy uses the win-chance curve published by Lichess. "Est. rating" is a rough estimate from your average centipawn loss, not an official rating.</p>`;
+    <p class="foot">Accuracy uses the win-chance curve published by Lichess. "Est. rating" is a rough estimate from the win chance you lost per move while the game was still open (only your moves count, not the opponent's rating), not an official rating.</p>`;
 }
 function gamesClick(b) {
   const g = b.dataset && b.dataset.g;
@@ -323,7 +323,7 @@ function reviewShow(v) {
         ${labelPicker(r)}
         ${classTable(v)}
         <div class="sep"></div>
-        <div class="acc-row"><span class="gr">${wSt.rating ?? "–"}</span><span class="small" title="A rough estimate from average centipawn loss">Game Rating</span><span class="gr">${bSt.rating ?? "–"}</span></div>
+        <div class="acc-row"><span class="gr">${wSt.rating ?? "–"}</span><span class="small" title="A rough estimate from the win chance you lost per move while the game was still open. Only the moves count, not anyone's rating.">Game Rating</span><span class="gr">${bSt.rating ?? "–"}</span></div>
         ${["opening", "middlegame", "endgame"].map(p => `<div class="acc-row"><span>${phaseIcon(wSt.phases[p])}</span><span class="small">${p[0].toUpperCase() + p.slice(1)}</span><span>${phaseIcon(bSt.phases[p])}</span></div>`).join("")}
       </div>
       ${summaryHtml(v)}

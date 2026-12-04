@@ -579,6 +579,9 @@ PUZZLE_STYLE = (
     "works (what the first move does and what it wins or forces), then add ONE short fun-fact sentence about the game using the names, "
     "titles, ratings, event or year in the fun-fact material, in a casual tone like \"FM X had just blundered with Bc4 here\". "
     "At most 75 words in total. If the player did not find it, be kind about it. "
+    "Say what the move wins, trades or forces only as the facts state it (the captures and material in the facts are exact): "
+    "never claim the player wins or regains material unless a fact says so. If the puzzle is from the player's own game, the fun "
+    "fact is about what YOU played there, never that the opponent blundered. "
     "You don't know who won the game or what was played after the puzzle: never say who won, beat or lost. ")
 
 

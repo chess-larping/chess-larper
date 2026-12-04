@@ -204,7 +204,7 @@ def mine(user):
             out.append({"id": f"me:{g['id']}:{m['ply']}", "src": "mine", "fen": prev["fen"], "setup": prev["uci"], "setup_san": prev["san"],
                         "solution": [m["best_uci"]], "line": m["best_line"], "best_san": m["best_san"],
                         "rating": int(base + (100 if m["label"] == "miss" else 0) + (100 if m.get("gap", 0) < 15 else 0)),
-                        "themes": [], "played": m["uci"], "played_san": m["san"], "loss": m["loss"], "label": m["label"],
+                        "themes": [], "played": m["uci"], "played_san": m["san"], "loss": m["loss"], "label": m["label"], "why": m.get("why") or [],
                         "clear": m.get("gap", 0) >= 10 or m["label"] == "blunder", "ply": m["ply"],
                         "game": {"site": "chess.com", "id": g["id"], "url": g.get("url"), "opp": g.get("opp"), "opp_elo": g.get("opp_elo"),
                                  "you_elo": g.get("you_elo"), "end": g.get("end"), "white": {"name": g.get("white")}, "black": {"name": g.get("black")},
@@ -331,6 +331,47 @@ THEMES = {
 }
 
 
+def _material(b, color):
+    v = {chess.PAWN: 1, chess.KNIGHT: 3, chess.BISHOP: 3, chess.ROOK: 5, chess.QUEEN: 9}
+    return sum(v.get(pc.piece_type, 0) * (1 if pc.color == color else -1) for pc in b.piece_map().values())
+
+
+def line_story(b, moves, solver_color):
+    """What actually gets captured along a line, and the material at its end, so the coach can't make up who wins what."""
+    from repertoire import PIECE
+    t, caps = b.copy(stack=False), []
+    for m in moves:
+        if m not in t.legal_moves:
+            break
+        cap = t.piece_at(m.to_square) or (chess.Piece(chess.PAWN, not t.turn) if t.is_en_passant(m) else None)
+        if cap:
+            who = "the player" if t.turn == solver_color else "the opponent"
+            caps.append(f"{t.san(m)} ({who} takes the {PIECE[cap.piece_type]} on {chess.square_name(m.to_square)})")
+        t.push(m)
+    if not caps:
+        return []
+    d = _material(t, solver_color) - _material(b, solver_color)
+    end = ("material ends level" if d == 0 else f"the player ends {abs(d)} point{'s' if abs(d) != 1 else ''} of material "
+           + ("up" if d > 0 else "down") + " compared with now")
+    return [f"Captures in that line: {', '.join(caps)}; {end}."]
+
+
+def _sans(b, text):
+    """Moves of a written line like '24...Nh6 25. gxh5 Rxh8' as Move objects (stops at the first one that doesn't fit)."""
+    t, out = b.copy(stack=False), []
+    for tok in str(text or "").split():
+        tok = tok.split(".")[-1]
+        if not tok:
+            continue
+        try:
+            m = t.parse_san(tok)
+        except ValueError:
+            break
+        out.append(m)
+        t.push(m)
+    return out
+
+
 def explain_facts(user, p, solved):
     from repertoire import board_facts
     b = chess.Board(p["fen"])
@@ -343,7 +384,16 @@ def explain_facts(user, p, solved):
     facts = [f"The player solves as {solver}. The opponent's last move was {p['setup_san']}.",
              f"The solution: {line}." + (" It ends in checkmate." if p["solution"] and _ends_in_mate(b, p["solution"]) else ""),
              "The player found it." if solved else "The player did not find it."]
+    from repertoire import PIECE
+    hit = [f"the {PIECE[b.piece_at(s).piece_type]} on {chess.square_name(s)}" for s in b.attacks(setup.to_square)
+           if b.piece_at(s) and b.piece_at(s).color == b.turn and b.piece_at(s).piece_type != chess.KING]
+    if hit:
+        facts.append(f"The opponent's last move {p['setup_san']} attacks {', '.join(hit[:2])}.")
     facts += board_facts(b, first)
+    longest = _sans(b, p["line"]) if p.get("line") else [chess.Move.from_uci(u) for u in p["solution"]]
+    if len(longest) > 1:
+        facts.append(f"Stockfish's line from here: {b.variation_san(longest)}.")
+    facts += line_story(b, longest, b.turn)
     themes = [THEMES[t] for t in p.get("themes", []) if t in THEMES and t not in ("short", "long", "veryLong", "oneMove", "master", "masterVsMaster")]
     if themes:
         facts.append("Puzzle themes from Lichess: " + ", ".join(themes) + ".")
@@ -366,8 +416,21 @@ def explain_facts(user, p, solved):
     elif p["src"] == "famous":
         facts.append(f"Fun-fact material: {g['white']['name']} (White) against {g['black']['name']} (Black), {g['event']}, {g['year']}. {g['story']}")
     elif p["src"] == "mine":
-        facts.append(f"This is from the player's own chess.com game against {g.get('opp')}. In that game the player played {p['played_san']} "
-                     f"here instead, which was a {p['label']} and lost {p['loss']}% win chance. Stockfish's line: {p.get('line')}.")
+        facts.append(f"Fun-fact material: this is from the player's OWN chess.com game against {g.get('opp')}. It was the player (\"you\"), "
+                     f"not the opponent, who played {p['played_san']} here in that game: a {p['label']} that lost {p['loss']}% win chance. "
+                     f"{g.get('opp')} only played {p['setup_san']}.")
+        try:
+            played = b.parse_san(p["played_san"])
+            after_bad = b.copy(stack=False)
+            after_bad.push(played)
+            if after_bad.is_attacked_by(not b.turn, played.to_square) and not after_bad.is_attacked_by(b.turn, played.to_square):
+                takers = [f"the {PIECE[after_bad.piece_at(s).piece_type]} on {chess.square_name(s)}"
+                          for s in after_bad.attackers(not b.turn, played.to_square)]
+                facts.append(f"After {p['played_san']}, the piece on {chess.square_name(played.to_square)} can be taken by "
+                             f"{', '.join(takers[:2])} and nothing defends it.")
+        except ValueError:
+            pass
+        facts += [f"Why {p['played_san']} was bad: {w}" for w in (p.get("why") or [])[:2]]
     after = b.copy(stack=False)
     after.push(first)
     return facts, [start, after.fen()]

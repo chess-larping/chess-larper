@@ -459,7 +459,12 @@ def board_facts(b, m):
             q = b.piece_at(s)
             if s != m.from_square and q.piece_type in (chess.BISHOP, chess.QUEEN, chess.ROOK):
                 gain = len(a.attacks(s)) - len(b.attacks(s))
-                if gain >= 3:
+                newly = [t for t in a.attacks(s) if t not in b.attacks(s) and a.piece_at(t) and a.piece_at(t).color != p.color
+                         and a.piece_at(t).piece_type != chess.KING]
+                if newly:   # a discovered attack: moving away uncovers this piece's line onto an enemy piece
+                    out.append(f"Moving the {PIECE[p.piece_type]} away opens the line of the {PIECE[q.piece_type]} on {chess.square_name(s)}, "
+                               f"which now attacks the {PIECE[a.piece_at(newly[0]).piece_type]} on {chess.square_name(newly[0])} (a discovered attack).")
+                elif gain >= 3:
                     out.append(f"It opens a line for the {PIECE[q.piece_type]} on {chess.square_name(s)} ({gain} more squares).")
     if a.is_check():
         out.append("It gives check.")

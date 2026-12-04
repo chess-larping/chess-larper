@@ -4,7 +4,10 @@ from your own mistakes.
 Numbers used (all standard, none secret):
   win %      = 50 + 50 * (2 / (1 + exp(-0.00368208 * cp)) - 1)       (Lichess's curve)
   accuracy   = 103.1668 * exp(-0.04354 * win% lost) - 3.1669         (Lichess's curve)
-  est. rating = 3100 * exp(-0.0125 * average centipawn loss)           (a rough fit, labelled as such)
+  game rating = 2840 - 1300 * ln(average win % lost per move, each move capped at 30)          (a rough fit, labelled as such)
+                counting only your non-book moves while the game was still open (best move's win chance 10-90%):
+                in a won or lost position every move is easy or hopeless, and that would make a weak opponent's
+                blunders inflate your number. Only the moves count, never anyone's rating. Needs 6 such moves.
 Move labels by win % lost: Excellent <= 2, Good <= 5, Inaccuracy <= 10, Mistake <= 20, Blunder > 20.
 """
 import json
@@ -59,6 +62,34 @@ def est_rating(acpl):
     if acpl is None:
         return None
     return int(max(100, min(3200, 3100 * math.exp(-K_ACPL * acpl))) / 10) * 10
+
+
+PLAY_A, PLAY_B, PLAY_CAP = 2840, 1300, 30   # fitted on 62 real game sides: bias ~0. ~1.2% lost per move -> 2600, 3% -> 1410, 7% -> 310
+# A move counts at most 30% lost, so one hung queen hurts the number a lot but doesn't erase the rest of the game.
+
+
+def play_rating(moves, least=6):
+    """A rating estimate from how well these moves were played, nothing else (see the top of this file)."""
+    sel = [min(PLAY_CAP, m["loss"]) for m in moves if m["label"] != "book" and 10 <= m.get("wp_best", 50) <= 90]
+    if len(sel) < least:
+        return None
+    lost = max(0.5, sum(sel) / len(sel))
+    return int(max(100, min(3000, PLAY_A - PLAY_B * math.log(lost))) / 10) * 10
+
+
+def refresh_ratings(r):
+    """Ratings of a stored review from its moves, so reviews made before this rule get it too."""
+    if not r or not r.get("stats"):
+        return r
+    for side, col in (("you", r["you"]), ("opp", "b" if r["you"] == "w" else "w")):
+        st = r["stats"].get(side)
+        if not st:
+            continue
+        mine_ = [m for m in r["moves"] if m["color"] == col]
+        st["rating"] = play_rating(mine_)
+        for ph, v in (st.get("phases") or {}).items():
+            v["rating"] = play_rating([m for m in mine_ if m["phase"] == ph], least=4)
+    return r
 
 
 def clip(cp):
@@ -354,8 +385,8 @@ def side_stats(moves, color):
         if pm:
             pa = round(sum(m["cpl"] for m in pp) / len(pp)) if pp else 0
             phases[ph] = {"moves": len(pm), "accuracy": accuracy([m["acc"] for m in pm]), "acpl": pa,
-                          "rating": est_rating(pa) if len(pp) >= 3 else None}
-    return {"accuracy": accuracy([m["acc"] for m in mine_]), "acpl": acpl, "rating": est_rating(acpl),
+                          "rating": play_rating(pm, least=4)}
+    return {"accuracy": accuracy([m["acc"] for m in mine_]), "acpl": acpl, "rating": play_rating(mine_),
             "counts": {k: counts.get(k, 0) for k in LABELS}, "phases": phases}
 
 
@@ -429,7 +460,7 @@ def path_for(user, gid):
 def load(user, gid):
     if kv.enabled():
         r = kv.get_json(f"review:{chesscom.clean_user(user)}:{gid}")
-        return r if r and r.get("version") == VERSION else None
+        return refresh_ratings(r) if r and r.get("version") == VERSION else None
     p = path_for(user, gid)
     for attempt in range(3):
         if not os.path.exists(p):
@@ -437,7 +468,7 @@ def load(user, gid):
         try:
             with open(p, encoding="utf-8") as f:
                 r = json.load(f)
-            return r if r.get("version") == VERSION else None
+            return refresh_ratings(r) if r.get("version") == VERSION else None
         except (OSError, ValueError):   # caught mid-save on Windows: try again in a moment
             time.sleep(0.1)
     return None
@@ -608,7 +639,7 @@ def report(user, games=None, target=None, current=None):
     n = len(you_moves)
     total_cpl = sum(m["cpl"] for _, m in you_moves)
     acpl = total_cpl / n if n else 0
-    est = est_rating(acpl)
+    est = play_rating([m for _, m in you_moves]) or est_rating(acpl)
     normal = sorted(m["cpl"] for _, m in you_moves)
     typical = normal[len(normal) // 2] if normal else 0
 
@@ -643,7 +674,7 @@ def report(user, games=None, target=None, current=None):
     for ph, vals in phases.items():
         mv = sum(v[0] for v in vals)
         pa = sum(v[0] * v[1] for v in vals) / mv
-        phase_out[ph] = {"acpl": round(pa), "rating": est_rating(pa), "accuracy": round(sum(v[0] * v[2] for v in vals) / mv, 1)}
+        phase_out[ph] = {"acpl": round(pa), "rating": play_rating([m for _, m in you_moves if m["phase"] == ph]), "accuracy": round(sum(v[0] * v[2] for v in vals) / mv, 1)}
 
     openings = defaultdict(lambda: {"games": 0, "score": 0.0, "acc": [], "book": [], "white": 0})
     for r in rs:
