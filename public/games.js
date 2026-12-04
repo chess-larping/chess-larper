@@ -226,19 +226,13 @@ function gamesClick(b) {
     return true;
   }
   if (g === "look-review") {
-    const msg = $("lookMsg");
-    document.querySelectorAll('[data-g="look-review"]').forEach(x => { x.disabled = true; });
-    lookReview(b.dataset.u, b.dataset.id, t => { msg.textContent = t; })
-      .then(() => { if (view.kind === "games") openReview(b.dataset.id, b.dataset.u); })
-      .catch(e => { msg.textContent = e.message; document.querySelectorAll('[data-g="look-review"]').forEach(x => { x.disabled = false; }); });
+    liveLook(b.dataset.u, b.dataset.id);
     return true;
   }
   if (g === "pgn-review") {
-    const msg = $("pgnMsg"), btn = b;
-    btn.disabled = true;
-    reviewPgn($("pgnText").value, $("pgnSide").value, t => { msg.textContent = t; })
-      .then(id => { if (view.kind === "games") openReview(id); })
-      .catch(e => { msg.textContent = e.message; btn.disabled = false; });
+    const text = $("pgnText").value;
+    if (!text.trim()) { $("pgnMsg").textContent = "Paste a PGN first."; return true; }
+    livePgn(text, $("pgnSide").value);
     return true;
   }
   if (g === "refresh") { refreshGames(b); return true; }
@@ -250,7 +244,7 @@ function gamesClick(b) {
     loadGames();
   } else if (g === "filter") { cc.filter = b.dataset.tc; save(); paintGames(); }
   else if (g === "analyse") liveReview(b.dataset.id);
-  else if (g === "analyse-new") analyse(shownGames().filter(x => !x.review).slice(0, 20).map(x => x.id), cc.deep);
+  else if (g === "analyse-new") liveBatch(shownGames().filter(x => !x.review).slice(0, 20).map(x => x.id), "games");
   else if (g === "open") openReview(b.dataset.id);
   else if (g === "look-open") openReview(b.dataset.id, b.dataset.u);
   else return false;
@@ -276,12 +270,12 @@ async function lookPaint(u) {
         : `<button class="btn main" data-g="look-review" data-id="${esc(g.id)}" data-u="${esc(d.user)}">Review</button>`}</td></tr>`;
   }).join("")}</tbody></table>`;
 }
-async function lookReview(user, id, say) {
+async function lookReview(user, id, say, prog = () => {}) {
   const deep = !!CC().deep;
   say("Stockfish is reviewing it… (a game takes about a minute)");
   const ask = async () => {
     for (let f = 0; ; f++) {
-      try { return await api("/api/analyse", { user, ids: [id], deep }); }
+      try { return await api("/api/analyse", { user, ids: [id], deep, budget: 12 }); }
       catch (e) { if (f >= 3) throw e; say("Still reviewing… (the server needed another go)"); await new Promise(r => setTimeout(r, 1500)); }
     }
   };
@@ -289,7 +283,7 @@ async function lookReview(user, id, say) {
   for (let k = 0; k < 60; k++) {
     if (s.inline) {
       if (!s.current && !(s.queued || []).length) break;
-      if (s.current) say(`Stockfish is reviewing it… ${Math.round(100 * s.current.done / Math.max(1, s.current.total))}%`);
+      if (s.current) { say(`Stockfish is reviewing it… ${Math.round(100 * s.current.done / Math.max(1, s.current.total))}%`); prog(s.current); }
       s = await ask();
       continue;
     }
@@ -297,6 +291,7 @@ async function lookReview(user, id, say) {
     const cur = s.current && s.current.id === id ? s.current : null;
     if (!cur && !(s.queued || []).includes(id)) break;
     say(cur ? `Stockfish is reviewing it… ${Math.round(100 * cur.done / Math.max(1, cur.total))}%` : "Waiting for the games ahead of it…");
+    if (cur) prog(cur);
     await new Promise(r => setTimeout(r, 800));
     k = Math.min(k, 5);
     try { s = await (await fetch("/api/analyse/status")).json(); } catch (e) {}
@@ -304,15 +299,16 @@ async function lookReview(user, id, say) {
   if (s.errors && s.errors[id]) throw new Error(s.errors[id]);
   delete G.reviews[id];
 }
-async function reviewPgn(pgn, side, say) {
-  const body = { user: CC().user, pgn, side: side || "", deep: !!CC().deep };
+async function reviewPgn(pgn, side, say, prog = () => {}, onId = () => {}) {
+  const body = { user: CC().user, pgn, side: side || "", deep: !!CC().deep, budget: 12 };
   say("Reading the game…");
   let s = await api("/api/import_pgn", body), fails = 0;
   const id = s.id;
-  for (let k = 0; k < 40; k++) {
+  onId(id);
+  for (let k = 0; k < 80; k++) {
     if (s.inline) {
       if (!s.current && !s.queued.length) break;
-      if (s.current) say(`Stockfish is reviewing it… ${Math.round(100 * s.current.done / Math.max(1, s.current.total))}%`);
+      if (s.current) { say(`Stockfish is reviewing it… ${Math.round(100 * s.current.done / Math.max(1, s.current.total))}%`); prog(s.current); }
       try { s = await api("/api/import_pgn", body); fails = 0; } catch (e) { if (++fails >= 3) throw e; }
       continue;
     }
@@ -320,6 +316,7 @@ async function reviewPgn(pgn, side, say) {
     const cur = s.current && s.current.id === id ? s.current : null;
     if (!cur && !s.queued.includes(id)) break;
     say(cur ? `Stockfish is reviewing it… ${Math.round(100 * cur.done / Math.max(1, cur.total))}%` : "Waiting for the games ahead of it…");
+    if (cur) prog(cur);
     await new Promise(r => setTimeout(r, 800));
     k = Math.min(k, 5);
     try { s = await (await fetch("/api/analyse/status")).json(); } catch (e) {}
@@ -328,68 +325,105 @@ async function reviewPgn(pgn, side, say) {
   delete G.reviews[id];
   return id;
 }
-function liveReview(id) {
-  G.live = { id, done: false, error: null };
-  delete G.reviews[id];
-  analyse([id], CC().deep, { budget: 12 })
-    .then(r => { if (G.live && G.live.id === id) { if (r === "done") G.live.done = true; else if (r === "queued") G.live.queued = true; } });
-  openReview(id);
+function liveStart(o) {
+  const L = G.live = Object.assign({ done: false, error: null, cur: null, over: false }, o);
+  if (L.id) delete G.reviews[L.id];
+  Promise.resolve().then(() => L.run(L)).then(() => { L.done = true; }, e => { L.error = e.message || String(e); });
+  CC().lastReview = L.id && !L.ids ? L.id : "__live"; CC().lastReviewUser = L.who || null; save();
+  setMode("review");
 }
-const liveDone = L => L.done || G.done.has(L.id) || (L.queued && G.status && !(G.status.current && G.status.current.id === L.id) && !(G.status.queued || []).includes(L.id));
+async function waitQueue(ids) {
+  for (;;) {
+    await new Promise(r => setTimeout(r, 1000));
+    const s = G.status;
+    if (!s) return;
+    const bad = ids.find(i => s.errors && s.errors[i]);
+    if (bad) throw new Error(s.errors[bad]);
+    if (!(s.current && ids.includes(s.current.id)) && !ids.some(i => (s.queued || []).includes(i))) return;
+  }
+}
+const runIds = (ids, deep) => async () => { if (await analyse(ids, deep, { budget: 12 }) === "queued") await waitQueue(ids); };
+function liveReview(id) { liveStart({ id, run: runIds([id], CC().deep) }); }
+function liveBatch(ids, back) {
+  if (!ids.length) return;
+  if (ids.length === 1) return liveReview(ids[0]);
+  liveStart({ id: ids[0], ids, back, run: runIds(ids, CC().deep) });
+}
+function liveLook(user, id) { liveStart({ id, who: user, run: L => lookReview(user, id, () => {}, c => { L.cur = c; }) }); }
+function livePgn(pgn, side) {
+  liveStart({ id: null, pgn, side, run: L => reviewPgn(pgn, side, () => {}, c => { L.cur = c; }, id => { L.id = id; }) });
+}
 function pgnSans(pgn) {
   return String(pgn || "").replace(/^\[.*\]\s*$/gm, "").replace(/\{[^}]*\}/g, " ").replace(/\$\d+/g, " ")
     .replace(/\d+\.(\.\.)?/g, " ").replace(/(1-0|0-1|1\/2-1\/2|\*)\s*$/, " ").split(/\s+/).filter(Boolean);
 }
-async function startLive(v) {
+function pgnTag(pgn, k) { const m = String(pgn || "").match(new RegExp("\\[" + k + ' "([^"]*)"\\]')); return m ? m[1] : ""; }
+async function liveGame(v, id) {
   const L = G.live, cc = CC();
-  panel.innerHTML = `<div class="msg">Getting the game…</div>`;
-  let g;
-  try { g = await api("/api/game/pgn", { user: cc.user, id: v.id }); } catch (e) { g = null; }
+  let g = null;
+  if (L.pgn && !L.ids) g = { pgn: L.pgn, white: pgnTag(L.pgn, "White"), black: pgnTag(L.pgn, "Black"), white_elo: pgnTag(L.pgn, "WhiteElo"),
+    black_elo: pgnTag(L.pgn, "BlackElo"),
+    you_white: L.side ? L.side !== "b" : pgnTag(L.pgn, "Black").toLowerCase() !== String(cc.user || "").toLowerCase() };
+  else { try { g = await api("/api/game/pgn", { user: L.who || cc.user, id }); } catch (e) { g = null; } }
   if (view !== v) return;
+  v.gid = id; v.g = g; v.cps = []; v.k = 0; v.hold = 0;
   v.line = [{ pos: new Pos() }];
   for (const tok of pgnSans(g && g.pgn)) {
     const p = v.line[v.line.length - 1].pos, m = p.fromSan(tok.replace(/^0-0-0$/, "O-O-O").replace(/^0-0$/, "O-O"));
     if (!m) break;
     v.line.push({ pos: p.play(m), m, san: p.san(m) });
   }
-  board.flip(g ? g.you_white : true);
+  board.flip(g ? g.you_white !== false : true);
   const name = (n, e) => `<b>${esc(n || "?")}</b> <span class="small">${e ? `(${e})` : ""}</span>`;
+  $("lvPlayers").innerHTML = g ? `${name(g.white, g.white_elo)}<span>vs</span>${name(g.black, g.black_elo)}` : "";
+  if (L.ids) $("lvHd").textContent = `Stockfish is reviewing game ${Math.max(1, L.ids.indexOf(id) + 1)} of ${L.ids.length}…`;
+}
+async function startLive(v) {
+  const L = G.live;
   panel.innerHTML = `<div class="rv-head"><span class="star">★</span><span>Game Review</span></div>
     <div class="coachbox"><div class="face" aria-hidden="true">!!</div><div class="bubble">
-      <div class="hd" id="lvHd">Stockfish is reviewing your game…</div>
-      <div class="small">Here's a replay while you wait. Your review opens by itself as soon as it's ready.</div></div></div>
-    ${g ? `<div class="row small" style="justify-content:space-between;margin:8px 0">${name(g.white, g.white_elo)}<span>vs</span>${name(g.black, g.black_elo)}</div>` : ""}
+      <div class="hd" id="lvHd">Stockfish is reviewing ${L.who ? `${esc(L.who)}'s game` : L.pgn ? "the game" : "your game"}…</div>
+      <div class="small">Here's a replay while you wait. ${L.ids ? "Your games come back to the list as each one is done." : "The review opens by itself as soon as it's ready."}</div></div></div>
+    <div class="row small" id="lvPlayers" style="justify-content:space-between;margin:8px 0"></div>
     <div id="lvGraph"></div>
     <div class="progress" role="progressbar" style="margin-top:8px"><i id="lvBar" style="width:0%;transition:width .6s linear"></i></div>
     <div class="row small" style="justify-content:space-between;margin-top:6px"><span id="lvMove"></span><span id="lvPct"></span></div>
-    <div class="rv-foot"><button class="btn" data-mode="games">Back to My Games</button></div>`;
-  v.k = 0; v.hold = 0;
-  const n = v.line.length - 1;
+    <div class="rv-foot"><button class="btn" data-mode="${L.back || "games"}">${L.back === "report" ? "Back to Report & Plan" : "Back to My Games"}</button></div>`;
+  v.line = [{ pos: new Pos() }];
+  await liveGame(v, L.ids ? L.ids[0] : L.id);
   const tick = () => {
     if (view !== v) { clearInterval(v.timer); return; }
+    const sc = G.status && G.status.current;
+    if (L.ids && sc && sc.id !== v.gid && L.ids.includes(sc.id) && !v.switching) {
+      v.switching = true;
+      liveGame(v, sc.id).then(() => { v.switching = false; });
+      return;
+    }
+    const n = v.line.length - 1;
     if (v.k >= n) { if (++v.hold > 4) { v.k = 0; v.hold = 0; } } else v.k++;
     const it = v.line[v.k];
     board.set(it.pos, { last: it.m ? [it.m.from, it.m.to] : null });
     $("lvMove").textContent = v.k ? `${Math.ceil(v.k / 2)}${v.k % 2 ? "." : "..."} ${it.san}` : "Start";
-    const cur = G.status && G.status.current && G.status.current.id === v.id ? G.status.current : null;
-    const cps = (cur && cur.cps) || v.cps || [];
-    if (cps.length > (v.cps || []).length) v.cps = cps.slice();
+    const cur = (sc && sc.id === v.gid ? sc : null) || (L.cur && (!L.cur.id || !v.gid || L.cur.id === v.gid || L.cur.id === L.id) ? L.cur : null);
+    const cps = (cur && cur.cps) || [];
+    if (cps.length > v.cps.length) v.cps = cps.slice();
     let pct = cur && cur.total > 1 ? cur.done / cur.total : 0;
     const B = G.batch;
-    if (B && B.id === v.id) {
+    if (B && B.id === v.gid) {
       const per = B.moves * estRate() * (B.deep ? 5 : 1), spent = (Date.now() - B.t0) / 1000;
       pct = Math.max(pct, Math.min(Math.max(B.base, 0.97), B.base + spent / Math.max(1, per)));
     }
+    if (L.ids) pct = (Math.max(0, L.ids.indexOf(v.gid)) + pct) / L.ids.length;
     $("lvBar").style.width = `${Math.round(100 * pct)}%`;
     $("lvPct").textContent = `${Math.round(100 * pct)}%`;
-    $("lvGraph").innerHTML = liveGraph(v.cps || [], n, v.k);
-    const err = G.status && G.status.errors && G.status.errors[v.id];
-    if (err) { clearInterval(v.timer); $("lvHd").textContent = `The review failed: ${err}`; G.live = null; return; }
-    if (liveDone(L)) {
+    $("lvGraph").innerHTML = liveGraph(v.cps, n, v.k);
+    if (L.error) { clearInterval(v.timer); L.over = true; $("lvHd").textContent = `The review failed: ${L.error}`; return; }
+    if (L.done) {
       clearInterval(v.timer);
-      $("lvHd").textContent = "Done! Opening your review…";
-      G.live = null;
-      setTimeout(() => { if (view === v) setMode("review"); }, 600);
+      L.over = true;
+      $("lvHd").textContent = L.ids ? "All done! Back to your games…" : "Done! Opening the review…";
+      if (L.id && !L.ids) { CC().lastReview = L.id; CC().lastReviewUser = L.who || null; save(); delete G.reviews[L.id]; }
+      setTimeout(() => { if (view === v) { G.live = null; setMode(L.ids ? (L.back || "games") : "review"); } }, 700);
     }
   };
   v.timer = setInterval(tick, 650);
@@ -418,7 +452,7 @@ async function startReview() {
   const cc = CC(), id = cc.lastReview, who = cc.lastReviewUser || cc.user;
   const v = { kind: "greview", id, cur: 0, onClick: reviewClick };
   view = v;
-  if (id && G.live && G.live.id === id && !liveDone(G.live) && !cc.lastReviewUser) { v.kind = "live"; startLive(v); return; }
+  if (G.live && !G.live.over && (id === "__live" || id === G.live.id)) { v.kind = "live"; startLive(v); return; }
   if (!id) {
     board.set(new Pos(), { last: null });
     panel.innerHTML = `<div class="head"><h1>Game Review</h1><p>Pick a game in <button class="textbtn" data-mode="games">My Games</button> and analyse it first.</p></div>`;
@@ -1135,7 +1169,7 @@ function reportClick(b) {
     $("report").innerHTML = `<div class="msg">Updating…</div>`;
     loadReport();
   } else if (g === "analyse20") {
-    const run20 = () => analyse((G.games || []).filter(x => !x.review && x.time_class === cc.tc).slice(0, 20).map(x => x.id), cc.deep);
+    const run20 = () => liveBatch((G.games || []).filter(x => !x.review && x.time_class === cc.tc).slice(0, 20).map(x => x.id), "report");
     if (G.games) run20(); else loadReport().then(run20);
   } else if (g === "drill") {
     const k = b.dataset.kind;

@@ -388,7 +388,8 @@ def create_app(args):
         user = user_of(d)
         s = deep.pgn_summary(d.get("pgn"), d.get("user"), d.get("side"))
         if args.hosted:
-            return {"id": s["id"], **deep.QUEUE.inline_run(user, [s], "deep" if d.get("deep") else "quick")}
+            budget = max(8.0, min(40.0, float(d.get("budget") or 40)))
+            return {"id": s["id"], **deep.QUEUE.inline_run(user, [s], "deep" if d.get("deep") else "quick", budget)}
         deep.QUEUE.add(user, [s], "deep" if d.get("deep") else "quick", first=True)
         return {"id": s["id"], **deep.QUEUE.status()}
 
