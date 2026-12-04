@@ -357,9 +357,9 @@ async function coachSay(el, facts, keep, opts = {}) {
   if (!el || !groqKey()) return;
   const id = run, tag = String(Math.random()), pos0 = board.pos;
   el.dataset.say = tag;
-  const old = el.querySelector(".pl-say"); if (old) old.remove();
+  const old = el.querySelector(".pl-say:not(.pl-tpl)"); if (old) old.remove();
   const show = d => {
-    const s = el.querySelector(".pl-say");
+    const s = el.querySelector(".pl-say:not(.pl-tpl)");
     if (!s) return;
     if (!d || !d.text) { s.remove(); return; }
     s.className = "pl-say"; s.innerHTML = esc(d.text);

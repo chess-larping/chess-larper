@@ -297,6 +297,7 @@ function reviewShow(v) {
   if (rec && (rec.color === "w") === v.you) {
     if (rec.arrows) arrows = arrowsOf(rec.arrows);
     else if (!rec.is_best && rec.label !== "book") arrows = [[sqOf(rec.best_uci.slice(0, 2)), sqOf(rec.best_uci.slice(2, 4)), "g"]];
+    else if (it.m) arrows = [[it.m.from, it.m.to, "g"]];
   }
   board.set(it.pos, { last: it.m ? [it.m.from, it.m.to] : null, arrows, badge: rec ? { s: it.m.to, kind: rec.label, text: LABEL[rec.label][0] } : null });
   reviewBars(v);
@@ -340,7 +341,7 @@ function reviewShow(v) {
       bubble = `<div class="hd">${lbl(my.label)}<span class="lc-${my.label}">Your move ${esc(my.san)} ${SAY[my.label]}</span>
           <span class="evp ${my.white_cp >= 0 ? "w" : ""}">${fmt(my.white_cp)}</span></div>
         <div>${WHY[my.label]}${my.loss > 1 ? ` <span class="small">(you lost ${my.loss}% win chance)</span>` : ""}</div>${better}${why}${reply}
-        <div style="margin-top:8px" class="row"><button class="btn main" data-g="idea">💡 ${IDEA_LABEL}</button>${BADMOVE.has(my.label) && my.label !== "inaccuracy" ? `<button class="btn" data-g="practise">Practise this position</button><button class="btn" data-g="whatif">Retry this move</button>` : ""}</div>`;
+        <div style="margin-top:8px" class="row">${IDEA_FOR.has(my.label) ? `<button class="btn main" data-g="idea">💡 ${IDEA_LABEL}</button>` : ""}${BADMOVE.has(my.label) && my.label !== "inaccuracy" ? `<button class="btn" data-g="practise">Practise this position</button><button class="btn" data-g="whatif">Retry this move</button>` : ""}</div>`;
     }
     const nb = nextBad(v, 1);
     panel.innerHTML = `${title}
@@ -397,9 +398,31 @@ function reviewFacts(v, mi) {
   return { facts, lines, fens: [before, after], style: full ? "review" : "short",
     cache: `rv3:${v.r.game.id}:${mi}:${v.r.labelStyle}`, delay: KEY_MOMENT.has(my.label) ? 0 : my.label === "great" ? 2000 : 1200 };
 }
+const IDEA_FOR = new Set(["brilliant", "great", "inaccuracy", "miss", "mistake", "blunder"]);
+function reviewTemplate(v, mi) {
+  const my = v.line[mi].rec, g = v.r.game, name = g.opening;
+  if (my.label === "book") {
+    const last = my.ply + 1 >= (g.book_plies || 0);
+    return name ? (last ? `${my.san} is the last book move of the ${name}. From here you're on your own.` : `${my.san} is a book move in the ${name}.`)
+      : `${my.san} is a book move.`;
+  }
+  if (my.label === "best") return my.is_best ? `${my.san} is the best move.` : `${my.san} is as good as the top move, ${my.best_san}.`;
+  if (my.label === "excellent") return `${my.san} is an excellent move. The top move was ${my.best_san}.`;
+  if (my.label === "good") return `${my.san} is a good move. The top recommended move was ${my.best_san}.`;
+  if (my.label === "great") return `${my.san} is a great move: the only move that keeps it going${my.gap ? ` (the next best gave up ${my.gap}% win chance)` : ""}.`;
+  return null;
+}
 function reviewSay(v, mi) {
+  const el = panel.querySelector(".bubble"), my = v.line[mi].rec, t = reviewTemplate(v, mi);
+  if (t) el.insertAdjacentHTML("afterbegin", `<div class="pl-say pl-tpl">${esc(t)}</div>`);
+  if (t && my.label !== "great") return;
   const f = reviewFacts(v, mi);
-  coachSay(panel.querySelector(".bubble"), f.facts, null, f);
+  if (my.label === "great" && !SAY_CACHE.has(f.cache)) {
+    setTimeout(() => { if (el.isConnected) coachSay(el, f.facts, () => { const x = el.querySelector(".pl-tpl"); if (x) x.remove(); }, Object.assign({}, f, { delay: 0 })); }, 2000);
+    return;
+  }
+  if (t) { const x = el.querySelector(".pl-tpl"); if (x) x.remove(); }
+  coachSay(el, f.facts, null, f);
 }
 async function reviewPrefetch(v) {
   if (!groqKey()) return;
