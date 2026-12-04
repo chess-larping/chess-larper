@@ -111,6 +111,7 @@ async function analyse(ids, deep, opt = {}) {
   } catch (e) { clearInterval(G.batchTick); G.batch = null; G.status = null; paintProgress(); alert(e.message); }
 }
 function startGames() {
+  beWarm();
   wide(true);
   board.enabled = false;
   view = { kind: "games", onClick: gamesClick };
@@ -347,7 +348,7 @@ function beBoot(mt) {
       const s = String(e.data);
       if (s === "uciok") {
         if (threads > 1) w.postMessage(`setoption name Threads value ${threads}`);
-        w.postMessage("setoption name Hash value 32");
+        w.postMessage(`setoption name Hash value ${threads > 4 ? 64 : 32}`);
         w.postMessage("setoption name MultiPV value 2");
         w.postMessage("isready");
       } else if (s === "readyok") { clearTimeout(to); w.onmessage = null; w.onerror = null; BE.threads = threads; res(w); }
@@ -365,6 +366,12 @@ function beStart() {
     BE.ready.catch(() => { BE.broken = true; BE.ready = null; });
   }
   return BE.ready;
+}
+function beWarm() {
+  if (BE.ready || BE.broken || BE.warming) return;
+  BE.warming = true;
+  const go = () => beStart().catch(() => {});
+  if (self.requestIdleCallback) requestIdleCallback(go, { timeout: 1500 }); else setTimeout(go, 600);
 }
 function beLines(w, fen, nodes) {
   return new Promise((res, rej) => {
@@ -521,7 +528,7 @@ async function startLive(v) {
     <div class="row small" id="lvPlayers" style="justify-content:space-between;margin:8px 0"></div>
     <div id="lvGraph"></div>
     <div class="progress" role="progressbar" style="margin-top:8px"><i id="lvBar" style="width:0%;transition:width .6s linear"></i></div>
-    <div class="row small" style="justify-content:space-between;margin-top:6px"><span id="lvMove"></span><span id="lvPct"></span></div>
+    <div class="row small" style="justify-content:space-between;margin-top:6px"><span id="lvMove"></span><span id="lvEngine" class="small" style="opacity:.7"></span><span id="lvPct"></span></div>
     <div class="rv-foot"><button class="btn" data-mode="${L.back || "games"}">${L.back === "report" ? "Back to Report & Plan" : "Back to My Games"}</button></div>`;
   v.line = [{ pos: new Pos() }];
   await liveGame(v, L.ids ? L.ids[0] : L.id);
@@ -539,6 +546,9 @@ async function startLive(v) {
     const cps = (cur && cur.cps) || [];
     if (cps.length > v.cps.length) v.cps = cps.slice();
     v.local = !!(cur && cur.local);
+    const eng = $("lvEngine");
+    if (eng && cur) eng.textContent = cur.local ? `Stockfish 19 on this device · ${BE.threads > 1 ? `${BE.threads} cores` : "1 core (this browser can't use more)"}`
+      : cur.total > 1 ? "Stockfish on the server" : "";
     v.src = cur;
     if (v.cps.length < 2) {
       if (v.k >= n) { if (++v.hold > 4) { v.k = 0; v.hold = 0; } } else v.k++;
@@ -641,6 +651,7 @@ function liveDraw(v) {
   requestAnimationFrame(frame);
 }
 async function startReview() {
+  beWarm();
   wide(false);
   board.enabled = false;
   const cc = CC(), id = cc.lastReview, who = cc.lastReviewUser || cc.user;

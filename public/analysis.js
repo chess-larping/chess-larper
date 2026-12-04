@@ -3,6 +3,7 @@ const AN = () => store.an || (store.an = { multipv: 3, deep: false, start: null,
 const AN_CACHE = new Map();
 const AN_TAB = Math.random().toString(36).slice(2);
 function startAnalysis() {
+  if (typeof beWarm === "function") beWarm();
   run++;
   const a = AN();
   const v = { kind: "analysis", onClick: anClick, line: null, cur: 0, res: null, err: "", msg: "" };
