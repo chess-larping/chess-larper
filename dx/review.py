@@ -76,15 +76,11 @@ def move_weights(moves):
 
 
 def side_accuracy(moves, color, keep=None):
-    """A side's accuracy the way Lichess works it out: the volatility-weighted mean of its moves' accuracies, averaged
-    with their harmonic mean (so one disaster counts but does not wipe out a game). keep: only moves for which it is true."""
-    ws = move_weights(moves)
-    pairs = [(m["acc"], w) for m, w in zip(moves, ws) if m["color"] == color and (keep is None or keep(m)) and m.get("acc") is not None]
-    if not pairs:
-        return None
-    weighted = sum(a * w for a, w in pairs) / sum(w for _, w in pairs)
-    harm = len(pairs) / sum(1 / max(a, 1) for a, _ in pairs)
-    return round((weighted + harm) / 2, 1)
+    """A side's accuracy: the mean of its moves' accuracies averaged with their harmonic mean (so one disaster counts but
+    does not wipe out a game). keep: only moves for which it is true."""
+    # Every move counts the same (the volatility weights in move_weights were tried and read ~5 points below chess.com
+    # for the player, so they are not used).
+    return accuracy([m["acc"] for m in moves if m["color"] == color and (keep is None or keep(m)) and m.get("acc") is not None])
 
 
 def est_rating(acpl):
