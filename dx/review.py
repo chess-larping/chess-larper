@@ -231,29 +231,28 @@ def phase_of(b, ply, was_endgame):
 
 
 # ---------- one game ----------
-BEST_CP = 10        # a move within 0.1 pawn of Stockfish's top move counts as Best (engines disagree at that size)
-EXCELLENT_CP = 40   # Excellent: at most 2% win chance AND at most 0.4 pawn away from the top move
+BEST_CP = 0         # Best: nothing lost (chess.com: 0.00), so only Stockfish's move or one exactly as good
 
 
 def quality(is_best, loss, cp_best, cp_after):
-    """Best/Excellent/Good/Inaccuracy/Mistake/Blunder from Stockfish's evals of the best move and the played move.
-    Mistakes are by win chance lost (Lichess's scale). The good labels also need the raw eval to be close: once a game
-    is decided, almost every move loses under 1% win chance, and that alone made far too many moves "Best"."""
+    """Best/Excellent/Good/Inaccuracy/Mistake/Blunder by the win chance the move lost, with chess.com's cut-offs
+    (support.chess.com "How are moves classified?"): Best = nothing lost (Stockfish's move, or one within 0.1 pawn of it),
+    Excellent up to 2%, Good 2-5%, Inaccuracy 5-10%, Mistake 10-20%, Blunder over 20%. (Chess.com also weighs in the
+    players' ratings; this site goes by the moves alone.)"""
     if loss > 20:
         return "blunder"
     if loss > 10:
         return "mistake"
     if loss > 5:
         return "inaccuracy"
-    diff = max(0, cp_best - cp_after)
-    if is_best or diff <= BEST_CP:
+    if is_best or max(0, cp_best - cp_after) <= BEST_CP:
         return "best"
-    if loss <= 2 and diff <= EXCELLENT_CP:
+    if loss <= 2:
         return "excellent"
     return "good"
 
 
-BRILL_V = 7   # version of the brilliant rule; stored reviews are relabelled once when it changes
+BRILL_V = 8   # version of the brilliant rule; stored reviews are relabelled once when it changes
 
 
 def is_brilliant(p):
@@ -263,7 +262,10 @@ def is_brilliant(p):
     win may exist (+15 instead of +9 costs ~2-5%), so up to 5% below the best is fine."""
     if not p.get("sac") or p["wp_after"] < 40 or p["loss"] > (5 if p["wp_after"] >= 90 else 2):
         return False
-    return p["wp_best"] < 90 or p["wp_after"] >= 90
+    # chess.com: "you should not be completely winning even if you hadn't found the move": the best other move
+    # (the second-best when this one is the best) must not already be winning outright
+    alt = p["wp_best"] - p.get("gap", 0) if p.get("is_best") else p["wp_best"]
+    return alt < WON
 
 
 def is_sac(b, m):
@@ -274,8 +276,6 @@ def is_sac(b, m):
         return False
     color = b.turn
     before = mine.balance(b, color)
-    if before >= 5:
-        return False   # already a rook or more up: giving some back is cashing in, not a brilliancy (chess.com: not when already completely winning)
     after = mine.settled_after(b, m, color)
     if after > before - 1 or not offers_piece(b, m):
         return False
@@ -309,6 +309,32 @@ def offers_piece(b, m):
     return False
 
 
+LABEL_V = 2   # version of the label rules; stored reviews are relabelled once when it changes
+
+
+def relabel_all(r):
+    """Apply the current label rules to a stored review from what it stored (sacrifices from the board, no engine)."""
+    moves = r["moves"]
+    for k, m in enumerate(moves):
+        if m["label"] == "book":
+            continue
+        b = chess.Board(m["fen"])
+        mv = chess.Move.from_uci(m["uci"])
+        p = dict(m)
+        p.setdefault("gap", 0)
+        p.setdefault("recapture", False)
+        if p["loss"] <= 5 and p["wp_after"] >= 40 and b.piece_type_at(mv.from_square) != chess.KING:
+            p["sac"] = is_sac(b, mv)
+        p["after_brilliant"] = any(o["label"] == "brilliant" for o in moves[max(0, k - 8):k] if o["color"] == m["color"])
+        prev = moves[k - 1] if k and moves[k - 1]["color"] != m["color"] else None
+        m["label"] = classify(1, p, prev, 0, b.legal_moves.count())
+    for side, col in (("you", r["you"]), ("opp", "b" if r["you"] == "w" else "w")):
+        c = Counter(m["label"] for m in moves if m["color"] == col)
+        r["stats"][side]["counts"] = {k: c.get(k, 0) for k in LABELS}
+    r["stats"]["moments"] = key_moments([m for m in moves if m["color"] == r["you"]])
+    r["labels"], r["brill"] = LABEL_V, BRILL_V
+
+
 def relabel_brilliants(r):
     """Apply the current brilliant rule to a stored review (sacrifices are found from the board alone, no engine)."""
     changed = False
@@ -339,19 +365,32 @@ def relabel_brilliants(r):
     return changed
 
 
+WINNING, LOSING, WON = 75, 25, 90   # win chance: a winning / losing position, and "completely winning"
+
+
+def _outlook(wp):
+    return 0 if wp < LOSING else 2 if wp > WINNING else 1
+
+
 def classify(i, p, prev, book_plies, legal):
-    """p is this ply's record; prev is the opponent's previous ply (or None)."""
+    """Chess.com's rules (support.chess.com "How are moves classified?"). p is this ply's record; prev is the
+    opponent's previous ply (or None)."""
     if i < book_plies:
         return "book"
     loss = p["loss"]
-    if prev is not None and prev["loss"] >= 10 and prev["label"] in ("mistake", "blunder", "miss") and loss >= 10:
-        if not (loss > 20 and p["wp_after"] < 30):
-            return "miss"
+    # Miss: failing to capitalize on the opponent's mistake: right after it, you give back 10%+ of the chance it gave
+    # you (a move that leaves you clearly lost is still a blunder). Chess.com's "winning" cut-off depends on the
+    # ratings; tried with a fixed one, this simpler rule matched chess.com's counts better.
+    if prev is not None and prev["loss"] >= 10 and prev["label"] in ("mistake", "blunder", "miss") and loss >= 10             and not (loss > 20 and p["wp_after"] < 30):
+        return "miss"
     q = quality(p["is_best"], loss, p["cp_best"], p["cp_after"])
     if is_brilliant(p) and not p.get("after_brilliant"):
         return "brilliant"
-    if q == "best":
-        if p["is_best"] and legal > 1 and p["gap"] >= 15 and p["wp_best"] < 92 and not p["recapture"]:
+    # Great: critical to the outcome: the only good move, or the move that turns losing into equal / equal into
+    # winning (every other move would leave you a class worse off)
+    if q == "best" and p["is_best"] and legal > 1 and not p["recapture"]:
+        second = p["wp_best"] - p["gap"]
+        if (p["gap"] >= 15 and p["wp_best"] < 92) or _outlook(p["wp_best"]) > _outlook(second):
             return "great"
     return q
 
@@ -541,7 +580,7 @@ def analyse_game(summary, depth="quick", progress=None, deadline=None, done=None
             rec["why"], rec["arrows"], rec["material"] = why, arrows, material
         out.append(rec)
 
-    return {"version": VERSION, "depth": depth, "nodes": nodes, "game": {k: v for k, v in summary.items() if k != "pgn"},
+    return {"version": VERSION, "labels": LABEL_V, "brill": BRILL_V, "depth": depth, "nodes": nodes, "game": {k: v for k, v in summary.items() if k != "pgn"},
             "pgn": summary["pgn"], "moves": out, "you": "w" if you else "b", "stats": game_stats(out, summary, base, inc)}
 
 
@@ -631,8 +670,8 @@ def path_for(user, gid):
 
 def _upgrade(user, gid, r):
     """Bring a stored review up to the current rules that need no engine (once; saved back)."""
-    if r.get("brill") != BRILL_V and r.get("moves") and r.get("stats"):
-        relabel_brilliants(r)
+    if (r.get("labels") != LABEL_V or r.get("brill") != BRILL_V) and r.get("moves") and r.get("stats"):
+        relabel_all(r)
         try:
             store(user, gid, r)
         except Exception:

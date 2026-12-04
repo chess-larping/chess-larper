@@ -377,6 +377,8 @@ async function liveGame(v, id) {
   const name = (n, e) => `<b>${esc(n || "?")}</b> <span class="small">${e ? `(${e})` : ""}</span>`;
   $("lvPlayers").innerHTML = g ? `${name(g.white, g.white_elo)}<span>vs</span>${name(g.black, g.black_elo)}` : "";
   if (L.ids) $("lvHd").textContent = `Stockfish is reviewing game ${Math.max(1, L.ids.indexOf(id) + 1)} of ${L.ids.length}…`;
+  v.shown = 0; v.prevHave = 0; v.lastGrowT = 0; v.int = 0; v.speed = 0; v.finish = false;
+  if ($("lvGraph")) $("lvGraph").innerHTML = liveGraph(v.line.length - 1);
 }
 async function startLive(v) {
   const L = G.live;
@@ -391,6 +393,7 @@ async function startLive(v) {
     <div class="rv-foot"><button class="btn" data-mode="${L.back || "games"}">${L.back === "report" ? "Back to Report & Plan" : "Back to My Games"}</button></div>`;
   v.line = [{ pos: new Pos() }];
   await liveGame(v, L.ids ? L.ids[0] : L.id);
+  liveDraw(v);
   const tick = () => {
     if (view !== v) { clearInterval(v.timer); return; }
     const sc = G.status && G.status.current;
@@ -416,35 +419,82 @@ async function startLive(v) {
     if (L.ids) pct = (Math.max(0, L.ids.indexOf(v.gid)) + pct) / L.ids.length;
     $("lvBar").style.width = `${Math.round(100 * pct)}%`;
     $("lvPct").textContent = `${Math.round(100 * pct)}%`;
-    $("lvGraph").innerHTML = liveGraph(v.cps, n, v.k);
+    v.cur = v.k;
     if (L.error) { clearInterval(v.timer); L.over = true; $("lvHd").textContent = `The review failed: ${L.error}`; return; }
     if (L.done) {
       clearInterval(v.timer);
       L.over = true;
       $("lvHd").textContent = L.ids ? "All done! Back to your games…" : "Done! Opening the review…";
       if (L.id && !L.ids) { CC().lastReview = L.id; CC().lastReviewUser = L.who || null; save(); delete G.reviews[L.id]; }
-      setTimeout(() => { if (view === v) { G.live = null; setMode(L.ids ? (L.back || "games") : "review"); } }, 700);
+      liveFinish(v, L).then(() => { if (view === v) { G.live = null; setMode(L.ids ? (L.back || "games") : "review"); } });
     }
   };
   v.timer = setInterval(tick, 650);
   tick();
 }
-function liveGraph(cps, n, k, H = 110) {
-  const W = 640;
-  if (!n) return "";
-  const x = i => (i / n) * W, y = cp => H * (1 - wpOf(cp) / 100);
-  const pts = cps.slice(0, n + 1).map((cp, i) => [x(i), y(cp == null ? 0 : cp)]);
-  const line = pts.length > 1 ? "M" + pts.map(p => `${p[0].toFixed(1)} ${p[1].toFixed(1)}`).join(" L") : "";
-  const area = pts.length > 1 ? `M0 ${H} ` + pts.map(p => `L${p[0].toFixed(1)} ${p[1].toFixed(1)}`).join(" ") + ` L${pts[pts.length - 1][0].toFixed(1)} ${H} Z` : "";
+const LG = { W: 640, H: 110 };
+async function liveFinish(v, L) {
+  if (L.id && !L.ids) {
+    try {
+      const r = G.reviews[L.id] = await api("/api/game_review", { user: L.who || CC().user, id: L.id });
+      if (view === v && r.moves && r.moves.length) {
+        v.finish = true;
+        v.cps = [(v.cps && v.cps[0] != null) ? v.cps[0] : 30].concat(r.moves.map(m => m.white_cp));
+      }
+    } catch (e) {}
+  }
+  const t0 = Date.now();
+  while (view === v && v.cps && v.shown < v.cps.length - 1.01 && Date.now() - t0 < 2500) await new Promise(r => setTimeout(r, 50));
+  await new Promise(r => setTimeout(r, 350));
+}
+function liveGraph(n) {
+  const { W, H } = LG;
   return `<div class="chart" aria-label="Evaluation graph, drawn as Stockfish works">
-    <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" style="height:${H}px;border-radius:6px;box-shadow:0 0 0 1px var(--line)" role="img">
+    <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" style="height:${H}px;border-radius:6px;box-shadow:0 0 0 1px var(--line);display:block" role="img">
       <rect width="${W}" height="${H}" fill="#2b312e"/>
-      ${area ? `<path d="${area}" fill="#ecebe0"/>` : ""}
+      <path id="lgArea" d="" fill="#ecebe0"/>
       <line x1="0" x2="${W}" y1="${H / 2}" y2="${H / 2}" stroke="#8f988f" stroke-width="1" stroke-dasharray="3 4" vector-effect="non-scaling-stroke"/>
-      ${line ? `<path d="${line}" fill="none" stroke="#7d877f" stroke-width="1.5" vector-effect="non-scaling-stroke"/>` : ""}
-      ${pts.length ? `<circle cx="${pts[pts.length - 1][0].toFixed(1)}" cy="${pts[pts.length - 1][1].toFixed(1)}" r="3" fill="var(--brilliant)"/>` : ""}
-      <line x1="${x(k)}" x2="${x(k)}" y1="0" y2="${H}" stroke="var(--brilliant)" stroke-width="2" vector-effect="non-scaling-stroke" opacity=".7"/>
+      <path id="lgLine" d="" fill="none" stroke="#7d877f" stroke-width="1.5" vector-effect="non-scaling-stroke"/>
+      <line id="lgHead" x1="0" x2="0" y1="0" y2="${H}" stroke="var(--good)" stroke-width="1.5" vector-effect="non-scaling-stroke" opacity=".8"/>
+      <line id="lgCur" x1="0" x2="0" y1="0" y2="${H}" stroke="var(--brilliant)" stroke-width="2" vector-effect="non-scaling-stroke" opacity=".55"/>
     </svg></div>`;
+}
+function liveDraw(v) {
+  const { W, H } = LG;
+  let last = performance.now();
+  const frame = now => {
+    if (view !== v || !$("lgLine")) return;
+    const dt = Math.min(0.1, (now - last) / 1000); last = now;
+    const n = Math.max(1, v.line.length - 1), cps = v.cps || [];
+    const have = Math.max(0, cps.length - 1);
+    if (have > (v.prevHave || 0)) {
+      const t = now, inline = !!(G.batch && G.batch.id === v.gid) || !!(G.live && G.live.cur);
+      if (v.lastGrowT) v.int = v.int ? 0.5 * v.int + 0.5 * (t - v.lastGrowT) : t - v.lastGrowT;
+      v.lastGrowT = t; v.prevHave = have;
+      const span = v.finish ? 0.8 : Math.max(0.6, Math.min(14, (v.int || (inline ? 12000 : 1200)) / 1000));
+      v.speed = Math.max(0.5, (have - v.shown) / span);
+    }
+    if (have > v.shown) v.shown = Math.min(have, v.shown + (v.speed || 2) * dt);
+    const x = i => (i / n) * W, y = cp => H * (1 - wpOf(cp == null ? 0 : cp) / 100);
+    const k = Math.floor(v.shown), f = v.shown - k;
+    if (cps.length) {
+      const pts = [];
+      for (let i = 0; i <= Math.min(k, have); i++) pts.push([x(i), y(cps[i])]);
+      if (f > 0 && k + 1 <= have) {
+        const ya = y(cps[k]), yb = y(cps[k + 1]), e = f * f * (3 - 2 * f);
+        pts.push([x(k + f), ya + (yb - ya) * e]);
+      }
+      const tipX = pts[pts.length - 1][0];
+      const d = "M" + pts.map(p => `${p[0].toFixed(1)} ${p[1].toFixed(1)}`).join(" L");
+      $("lgLine").setAttribute("d", d);
+      $("lgArea").setAttribute("d", `M0 ${H} L` + pts.map(p => `${p[0].toFixed(1)} ${p[1].toFixed(1)}`).join(" L") + ` L${tipX.toFixed(1)} ${H} Z`);
+      $("lgHead").setAttribute("x1", tipX); $("lgHead").setAttribute("x2", tipX);
+    }
+    const cx = x(v.cur || 0);
+    $("lgCur").setAttribute("x1", cx); $("lgCur").setAttribute("x2", cx);
+    requestAnimationFrame(frame);
+  };
+  requestAnimationFrame(frame);
 }
 async function startReview() {
   wide(false);
