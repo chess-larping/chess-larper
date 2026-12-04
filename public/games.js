@@ -225,10 +225,11 @@ async function startReview() {
     if (!m) break;
     v.line.push({ pos: p.play(m), m, rec });
   }
-  v.goTo = i => { v.cur = Math.max(0, Math.min(v.line.length - 1, i)); reviewShow(v); };
-  v.step = d => v.goTo(v.cur + d);
+  v.goTo = i => { if (v.page === "idea") v.page = "moves"; v.cur = Math.max(0, Math.min(v.line.length - 1, i)); reviewShow(v); };
+  v.step = d => v.page === "idea" ? ideaStep(v, d) : v.goTo(v.cur + d);
   board.flip(v.you);
   reviewShow(v);
+  reviewPrefetch(v);
 }
 const LABEL_STYLES = { chesscom: "Chess.com style", stockfish: "Stockfish (plain)" };
 function labelStyle(r) {
@@ -236,7 +237,7 @@ function labelStyle(r) {
   for (const m of r.moves) {
     if (m.label0 == null) m.label0 = m.label;
     m.label = style === "chesscom" || m.label0 === "book" ? m.label0
-      : m.loss > 15 ? "blunder" : m.loss > 10 ? "mistake" : m.loss > 5 ? "inaccuracy" : m.is_best ? "best" : "good";
+      : m.loss > 20 ? "blunder" : m.loss > 10 ? "mistake" : m.loss > 5 ? "inaccuracy" : m.is_best ? "best" : "good";
   }
   for (const [side, col] of [["you", r.you], ["opp", r.you === "w" ? "b" : "w"]]) {
     const c = Object.fromEntries(ORDER.map(k => [k, 0]));
@@ -331,15 +332,15 @@ function reviewShow(v) {
   } else {
     const mi = myLast(v), my = mi > 0 ? v.line[mi].rec : null;
     let bubble;
-    if (!my) bubble = `<div class="hd">${rec ? `${esc(moveNo(rec.ply))} ${esc(rec.san)} was played.` : "The starting position."}</div><div>You haven't moved yet. Press ▶ to go through the game, or drag a piece to play a different move.</div>`;
+    if (!my) bubble = `<div class="hd">${rec ? `${esc(rec.san)} was played.` : "The starting position."}</div><div>You haven't moved yet. Press ▶ to go through the game, or drag a piece to play a different move.</div>`;
     else {
       const better = !my.is_best && my.label !== "book" ? `<div style="margin-top:6px"><b>Best was:</b> <b class="mono">${esc(my.best_san)}</b> <span class="small mono">${esc(my.best_line)}</span></div>` : "";
       const why = my.why ? `<ul>${my.why.map(t => `<li>${esc(t)}</li>`).join("")}</ul>` : "";
       const reply = rec !== my ? `<div class="small" style="margin-top:6px">They answered ${lbl(rec.label)}<b class="mono">${esc(rec.san)}</b> (${LABEL[rec.label][1].toLowerCase()}).</div>` : "";
-      bubble = `<div class="hd">${lbl(my.label)}<span class="lc-${my.label}">Your move ${esc(moveNo(my.ply))} ${esc(my.san)} ${SAY[my.label]}</span>
+      bubble = `<div class="hd">${lbl(my.label)}<span class="lc-${my.label}">Your move ${esc(my.san)} ${SAY[my.label]}</span>
           <span class="evp ${my.white_cp >= 0 ? "w" : ""}">${fmt(my.white_cp)}</span></div>
         <div>${WHY[my.label]}${my.loss > 1 ? ` <span class="small">(you lost ${my.loss}% win chance)</span>` : ""}</div>${better}${why}${reply}
-        ${BADMOVE.has(my.label) && my.label !== "inaccuracy" ? `<div style="margin-top:8px" class="row"><button class="btn main" data-g="practise">Practise this position</button><button class="btn" data-g="whatif">Retry this move</button></div>` : ""}`;
+        <div style="margin-top:8px" class="row"><button class="btn main" data-g="idea">💡 ${IDEA_LABEL}</button>${BADMOVE.has(my.label) && my.label !== "inaccuracy" ? `<button class="btn" data-g="practise">Practise this position</button><button class="btn" data-g="whatif">Retry this move</button>` : ""}</div>`;
     }
     const nb = nextBad(v, 1);
     panel.innerHTML = `${title}
@@ -354,32 +355,123 @@ function reviewShow(v) {
         <button class="btn" data-g="toanalysis">Open in Analysis</button></div>`;
     const sh = panel.querySelector(".gsheet .on");
     if (sh) { const box = panel.querySelector(".gsheet"); box.scrollTop = Math.max(0, sh.offsetTop - box.offsetTop - box.clientHeight / 2); }
-    if (my) reviewSay(v, mi, my, rec);
+    if (my) reviewSay(v, mi);
   }
   bindChart(v);
 }
-function reviewSay(v, mi, my, rec) {
+const KEY_MOMENT = new Set(["brilliant", "inaccuracy", "mistake", "miss", "blunder"]);
+const IDEA_LABEL = "Explain the idea";
+const evText = cp => cp >= 9000 ? "White is mating" : cp <= -9000 ? "Black is mating" : `${cp >= 0 ? "+" : ""}${(cp / 100).toFixed(1)} (${cp >= 0 ? "White" : "Black"} better)`;
+function rvAnswer(rec) {
+  const t = (rec.why || []).find(x => x.startsWith("Stockfish's answer:"));
+  const m = t && t.match(/^Stockfish's answer:\s*(.*?)(?:, which .*|\.)?$/);
+  return m ? m[1].trim() : "";
+}
+function reviewFacts(v, mi) {
+  const my = v.line[mi].rec, full = KEY_MOMENT.has(my.label) || my.label === "great";
+  const before = v.line[mi - 1].pos.fen(), after = v.line[mi].pos.fen(), side = v.you ? "w" : "b";
   const facts = [`The player plays ${v.you ? "White" : "Black"}.`,
-    `The player's move ${moveNo(my.ply)} ${my.san} ${SAY[my.label]}${my.loss > 1 ? `: it lost ${my.loss}% win chance` : ""}.`];
-  if (!my.is_best && my.label !== "book") facts.push(`Instead of ${my.san}, the player's best move was ${my.best_san} (Stockfish's choice for the player, not a reply). Stockfish's line: ${my.best_line}.`);
-  else if (my.label !== "book") facts.push(`${my.san} was Stockfish's top move.`);
-  facts.push(...(my.why || []));
-  const ev = cp => cp >= 9000 ? "White is mating" : cp <= -9000 ? "Black is mating" : `${cp >= 0 ? "+" : ""}${(cp / 100).toFixed(1)} (${cp >= 0 ? "White" : "Black"} better)`;
-  const before = mi > 1 ? v.line[mi - 1].rec.white_cp : 30;
-  facts.push(`Evaluation before the move: ${ev(before)}; after it: ${ev(my.white_cp)}.`);
-  const next = [];
-  for (let i = mi + 1; i < v.line.length && next.length < 6; i++) {
-    const r = v.line[i].rec, mine = (r.color === "w") === v.you;
-    next.push(`${moveNo(r.ply)} ${r.san} (${mine ? "the player" : "the opponent"}: ${LABEL[r.label][1].toLowerCase()})`);
+    `The player's move ${my.san} ${SAY[my.label]}${my.loss > 1 ? `: it lost ${my.loss}% win chance` : ""}.`];
+  if (!my.is_best && my.label !== "book") facts.push(`Instead of ${my.san}, the player's best move was ${my.best_san} (Stockfish's choice for the player, not a reply).${full ? ` Stockfish's line: ${my.best_line}.` : ""}`);
+  else if (my.label !== "book") facts.push(`${my.san} was Stockfish's top move.${full && my.best_line ? ` Stockfish's line: ${my.best_line}.` : ""}`);
+  const lines = [];
+  if (full) {
+    facts.push(...(my.why || []));
+    const prevCp = mi > 1 ? v.line[mi - 1].rec.white_cp : 30;
+    facts.push(`Evaluation before the move: ${evText(prevCp)}; after it: ${evText(my.white_cp)}.`);
+    const next = [];
+    for (let i = mi + 1; i < v.line.length && next.length < 6; i++) {
+      const r = v.line[i].rec, mine = (r.color === "w") === v.you;
+      next.push(`${r.san} (${mine ? "the player" : "the opponent"}: ${LABEL[r.label][1].toLowerCase()})`);
+    }
+    if (next.length) {
+      const end = v.line[Math.min(v.line.length - 1, mi + next.length)].rec;
+      facts.push(`What happened next in the game: ${next.join(", ")}. Evaluation after these moves: ${evText(end.white_cp)}.`);
+      const slip = v.line.slice(mi + 1, mi + 1 + next.length).map(x => x.rec).find(r => (r.color === "w") !== v.you && BADMOVE.has(r.label));
+      if (BADMOVE.has(my.label)) facts.push(slip ? `The opponent did not punish it at once: ${slip.san} ${SAY[slip.label]}.` : "The opponent's next moves were accurate.");
+    } else facts.push(`This was the last move of the game (${v.r.game.how || "the game ended"}).`);
+    const ans = rvAnswer(my);
+    if (ans) lines.push({ fen: after, line: ans, player: side, name: `Stockfish's answer to ${my.san}` });
+    if (my.best_line) lines.push({ fen: before, line: my.best_line, player: side, name: "Stockfish's best line" });
   }
-  if (next.length) {
-    const end = v.line[Math.min(v.line.length - 1, mi + next.length)].rec;
-    facts.push(`What happened next in the game: ${next.join(", ")}. Evaluation after these moves: ${ev(end.white_cp)}.`);
-    const slip = v.line.slice(mi + 1, mi + 1 + next.length).map(x => x.rec).find(r => (r.color === "w") !== v.you && BADMOVE.has(r.label));
-    if (BADMOVE.has(my.label)) facts.push(slip ? `The opponent did not punish it at once: ${slip.san} ${SAY[slip.label]}.` : "The opponent's next moves were accurate.");
-  } else facts.push(`This was the last move of the game (${v.r.game.how || "the game ended"}).`);
-  coachSay(panel.querySelector(".bubble"), facts, null,
-    { fens: [v.line[mi - 1].pos.fen(), v.line[mi].pos.fen()], cache: `rv2:${v.r.game.id}:${mi}:${v.cur}:${v.r.labelStyle}`, delay: 350, style: "review" });
+  return { facts, lines, fens: [before, after], style: full ? "review" : "short",
+    cache: `rv3:${v.r.game.id}:${mi}:${v.r.labelStyle}`, delay: KEY_MOMENT.has(my.label) ? 0 : my.label === "great" ? 2000 : 1200 };
+}
+function reviewSay(v, mi) {
+  const f = reviewFacts(v, mi);
+  coachSay(panel.querySelector(".bubble"), f.facts, null, f);
+}
+async function reviewPrefetch(v) {
+  if (!groqKey()) return;
+  const token = v.prefetch = {};
+  for (let mi = 1; mi < v.line.length; mi++) {
+    const rec = v.line[mi].rec;
+    if ((rec.color === "w") !== v.you || !KEY_MOMENT.has(rec.label)) continue;
+    const f = reviewFacts(v, mi);
+    if (SAY_CACHE.has(f.cache)) continue;
+    if (view !== v || v.prefetch !== token) return;
+    let d = null;
+    try { d = await sayFetch(f.facts, f); } catch (e) { return; }
+    if (!d || (!d.text && d.reason && d.reason !== "ungrounded")) return;
+    await new Promise(r => setTimeout(r, 1500));
+  }
+}
+function ideaLine(pos0, text) {
+  const steps = [];
+  let p = pos0;
+  for (let tok of String(text || "").replace(/…/g, "...").split(/\s+/)) {
+    tok = tok.split(".").pop().replace(/[,;]$/, "");
+    if (!tok) continue;
+    const m = p.fromSan(tok.replace(/^0-0-0$/, "O-O-O").replace(/^0-0$/, "O-O"));
+    if (!m) break;
+    steps.push({ m, san: p.san(m), white: p.white, pos: p = p.play(m) });
+    if (steps.length >= 8) break;
+  }
+  return steps;
+}
+function ideaOpen(v) {
+  const mi = myLast(v), my = v.line[mi].rec, before = v.line[mi - 1].pos;
+  const lines = [];
+  const played = { m: v.line[mi].m, san: my.san, white: before.white, pos: v.line[mi].pos };
+  const game = [];
+  for (let i = mi + 1; i < v.line.length && game.length < 5; i++) game.push({ m: v.line[i].m, san: v.line[i].rec.san, white: v.line[i - 1].pos.white, pos: v.line[i].pos });
+  if (BADMOVE.has(my.label)) {
+    const ans = ideaLine(v.line[mi].pos, rvAnswer(my));
+    lines.push({ name: `Why ${my.san} ${SAY[my.label]}`, steps: [played, ...(ans.length ? ans : game)] });
+    lines.push({ name: `What ${my.best_san} does`, steps: ideaLine(before, my.best_line) });
+  } else if (my.is_best && my.best_line) {
+    lines.push({ name: `The idea of ${my.san}`, steps: ideaLine(before, my.best_line) });
+    if (game.length) lines.push({ name: "What happened in the game", steps: [played, ...game] });
+  } else {
+    lines.push({ name: `After ${my.san}`, steps: [played, ...game] });
+    if (my.best_line && my.label !== "book") lines.push({ name: `Stockfish's ${my.best_san}`, steps: ideaLine(before, my.best_line) });
+  }
+  v.idea = { mi, lines: lines.filter(l => l.steps.length), li: 0, i: 0, before, text: (SAY_CACHE.get(reviewFacts(v, mi).cache) || {}).text };
+  v.page = "idea";
+  ideaShow(v);
+}
+function ideaStep(v, d) {
+  const L = v.idea.lines[v.idea.li];
+  v.idea.i = Math.max(0, Math.min(L.steps.length, v.idea.i + d));
+  ideaShow(v);
+}
+function ideaShow(v) {
+  const I = v.idea, my = v.line[I.mi].rec, L = I.lines[I.li] || { name: "", steps: [] }, st = I.i ? L.steps[I.i - 1] : null;
+  board.enabled = false; board.onMove = null;
+  const yours = st && st.white === v.you;
+  board.set(st ? st.pos : I.before, { last: st ? [st.m.from, st.m.to] : null, arrows: st ? [[st.m.from, st.m.to, yours ? "g" : "r"]] : [],
+    badge: st && I.i === 1 && st.san === my.san ? { s: st.m.to, kind: my.label, text: LABEL[my.label][0] } : null });
+  const why = I.text ? esc(I.text) : `${WHY[my.label]}${(my.why || []).length ? `<ul>${my.why.map(t => `<li>${esc(t)}</li>`).join("")}</ul>` : ""}`;
+  const cap = !st ? `The position before ${esc(my.san)}. Press ▶ to play through the idea.`
+    : `<b class="mono">${esc(st.san)}</b> <span class="small">${yours ? "your move" : "your opponent"}${I.i === 1 && st.san === my.san ? "" : I.i === L.steps.length ? " · end of the line" : ""}</span>`;
+  panel.innerHTML = `<div class="rv-head"><button class="textbtn" data-g="idea-back" aria-label="Back to the review">‹</button><span class="star">💡</span><span>${IDEA_LABEL}</span></div>
+    <div class="coachbox"><div class="face" aria-hidden="true">!!</div><div class="bubble"><div class="hd">${lbl(my.label)}<span class="lc-${my.label}">${esc(my.san)} ${SAY[my.label]}</span></div><div>${why}</div></div></div>
+    ${I.lines.length > 1 ? `<div class="row" style="gap:6px">${I.lines.map((l, k) => `<button class="btn${k === I.li ? " main" : ""}" data-g="idea-line" data-i="${k}" style="padding:4px 10px">${esc(l.name)}</button>`).join("")}</div>` : `<div class="small"><b>${esc(L.name)}</b></div>`}
+    <div class="msg" style="font-size:17px">${cap}</div>
+    <div class="small">Step ${I.i} of ${L.steps.length}. Use ◀ ▶ (or the arrow keys).</div>
+    <div class="rv-foot"><div class="navbtns"><button class="btn" data-g="idea-first" aria-label="Start">⏮</button><button class="btn" data-g="idea-prev" aria-label="Back">◀</button>
+      <button class="btn" data-g="idea-next" aria-label="Forward">▶</button><button class="btn" data-g="idea-last" aria-label="End">⏭</button></div>
+      <button class="btn" data-g="idea-back">Back to the review</button></div>`;
 }
 function classTable(v) {
   const s = v.r.stats, w = v.you ? s.you : s.opp, b = v.you ? s.opp : s.you;
@@ -473,6 +565,13 @@ function reviewClick(b) {
     else startWhatIf(v);
   }
   else if (g === "toanalysis") openAnalysis(v.line[0].pos.fen(), v.line.slice(1).map(x => uciOf(x.m)), v.cur);
+  else if (g === "idea") ideaOpen(v);
+  else if (g === "idea-back") { v.page = "moves"; reviewShow(v); }
+  else if (g === "idea-line") { v.idea.li = +b.dataset.i; v.idea.i = 0; ideaShow(v); }
+  else if (g === "idea-first") { v.idea.i = 0; ideaShow(v); }
+  else if (g === "idea-prev") ideaStep(v, -1);
+  else if (g === "idea-next") ideaStep(v, 1);
+  else if (g === "idea-last") ideaStep(v, 99);
   else if (g.startsWith("labels-")) { CC().labels = g.slice(7); save(); labelStyle(v.r); reviewShow(v); }
   else if (g === "start") { v.page = "moves"; v.goTo(Math.max(1, v.cur)); }
   else if (g === "summary") { v.page = "summary"; v.cur = 0; reviewShow(v); }
@@ -560,13 +659,29 @@ function whatIfShow(w, note) {
   const on = panel.querySelector(".gsheet .on");
   if (on) { const box = panel.querySelector(".gsheet"); box.scrollTop = Math.max(0, on.offsetTop - box.offsetTop - box.clientHeight / 2); }
   if (my && my.r) {
-    const r = my.r, facts = [`The player plays ${w.you ? "White" : "Black"}.`,
+    const r = my.r, side = w.you ? "w" : "b", before = w.hist[mi - 1].pos.fen(), after = w.hist[mi].pos.fen();
+    const facts = [`The player plays ${w.you ? "White" : "Black"}; the opponent is Stockfish playing at about ${w.elo}.`,
       `The player's move ${r.san} ${SAY[r.label]}${r.loss > 1 ? `: it lost ${r.loss}% win chance` : ""}.`,
-      r.label === "best" ? `${r.san} was Stockfish's top move.` : `Instead of ${r.san}, the player's best move was ${r.best_san} (Stockfish's choice for the player, not a reply).${r.line ? ` Stockfish's line: ${r.line}.` : ""}`,
+      r.label === "best" ? `${r.san} was Stockfish's top move.${r.line ? ` Stockfish's line: ${r.line}.` : ""}` : `Instead of ${r.san}, the player's best move was ${r.best_san} (Stockfish's choice for the player, not a reply).${r.line ? ` Stockfish's line: ${r.line}.` : ""}`,
       ...(r.why || [])];
-    if (idx > mi && h.san) facts.push(`The opponent (Stockfish) answered ${h.san}${h.label ? `, which ${SAY[h.label]}` : ""}.`);
+    const lines = [];
+    if (r.reply && !r.ok) lines.push({ fen: after, line: r.reply, player: side, name: `Stockfish's answer to ${r.san}` });
+    if (r.line) lines.push({ fen: before, line: r.line, player: side, name: "Stockfish's best line for the player" });
+    let fens = [before, after];
+    if (idx > mi && h.san) {
+      const hr = h.r;
+      facts.push(`The opponent (Stockfish) answered ${h.san}${h.label ? `, which ${SAY[h.label]}` : ""}${hr && hr.loss > 1 ? `: it gave away ${hr.loss}% win chance` : ""}.`);
+      if (hr && !hr.ok) {
+        facts.push(`The opponent's better move was ${hr.best_san}.`);
+        if (hr.reply) facts.push(`How the player punishes ${h.san} (Stockfish's best answer for the player): ${hr.reply}.`);
+        facts.push(...(hr.why || []).map(t => `About the opponent's move ${h.san}: ${t.replace(/you(r)?/g, (x, s) => s ? "their" : "them")}`));
+        if (hr.reply) lines.push({ fen: w.hist[mi + 1].pos.fen(), line: hr.reply, player: side, name: `the punishment of ${h.san}` });
+        fens = [w.hist[mi + 1].pos.fen(), after];
+      }
+      if (h.cp != null) facts.push(`Evaluation now: ${evText(h.cp)}.`);
+    }
     coachSay(panel.querySelector(".bubble"), facts, null,
-      { fens: [w.hist[mi - 1].pos.fen(), w.hist[mi].pos.fen()], cache: `wi:${w.fen}:${wiMoves(w).slice(0, idx).join(",")}:${h.label || ""}`, delay: 350 });
+      { fens, lines, style: "review", cache: `wi:${w.fen}:${wiMoves(w).slice(0, idx).join(",")}:${h.label || ""}:2`, delay: 350 });
   }
 }
 function rateEntry(w, entry, fenBefore) {

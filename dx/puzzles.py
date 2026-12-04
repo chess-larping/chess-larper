@@ -331,45 +331,14 @@ THEMES = {
 }
 
 
-def _material(b, color):
-    v = {chess.PAWN: 1, chess.KNIGHT: 3, chess.BISHOP: 3, chess.ROOK: 5, chess.QUEEN: 9}
-    return sum(v.get(pc.piece_type, 0) * (1 if pc.color == color else -1) for pc in b.piece_map().values())
-
-
 def line_story(b, moves, solver_color):
-    """What actually gets captured along a line, and the material at its end, so the coach can't make up who wins what."""
-    from repertoire import PIECE
-    t, caps = b.copy(stack=False), []
-    for m in moves:
-        if m not in t.legal_moves:
-            break
-        cap = t.piece_at(m.to_square) or (chess.Piece(chess.PAWN, not t.turn) if t.is_en_passant(m) else None)
-        if cap:
-            who = "the player" if t.turn == solver_color else "the opponent"
-            caps.append(f"{t.san(m)} ({who} takes the {PIECE[cap.piece_type]} on {chess.square_name(m.to_square)})")
-        t.push(m)
-    if not caps:
-        return []
-    d = _material(t, solver_color) - _material(b, solver_color)
-    end = ("material ends level" if d == 0 else f"the player ends {abs(d)} point{'s' if abs(d) != 1 else ''} of material "
-           + ("up" if d > 0 else "down") + " compared with now")
-    return [f"Captures in that line: {', '.join(caps)}; {end}."]
+    import review
+    return review.line_story(b, moves, solver_color)
 
 
 def _sans(b, text):
-    """Moves of a written line like '24...Nh6 25. gxh5 Rxh8' as Move objects (stops at the first one that doesn't fit)."""
-    t, out = b.copy(stack=False), []
-    for tok in str(text or "").split():
-        tok = tok.split(".")[-1]
-        if not tok:
-            continue
-        try:
-            m = t.parse_san(tok)
-        except ValueError:
-            break
-        out.append(m)
-        t.push(m)
-    return out
+    import review
+    return review.moves_of(b, text)
 
 
 def explain_facts(user, p, solved):

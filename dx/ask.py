@@ -594,6 +594,12 @@ REVIEW_STYLE = (
     "You may describe Stockfish's line and the game's next moves move by move as they are written in the facts. ")
 
 
+SHORT_STYLE = (
+    "You are a friendly chess coach talking to the player as \"you\". This move is a normal one: say in ONE short sentence "
+    "(at most 22 words) what it does or what idea it follows. ")
+MOVE_NO = re.compile(r"\b\d+\s*(?:\.\s*\.\s*\.|…|\.)\s*(?=[KQRBNa-hO])")
+
+
 def coach_line(key, llm, facts, fens=None, style=None):
     """Words the coach's facts as one or two plain sentences to the player, plus arrows Groq asks for.
     Like chat(): every move, square or percentage in the words must appear in the facts, else one rewrite, else None
@@ -604,7 +610,7 @@ def coach_line(key, llm, facts, fens=None, style=None):
     text = "\n".join(f"- {f}" for f in facts)
     draw = bool(fens)
     msgs = [{"role": "system", "content":
-             (OPENING_STYLE if style == "opening" else PUZZLE_STYLE if style == "puzzle" else REVIEW_STYLE if style == "review" else
+             (OPENING_STYLE if style == "opening" else PUZZLE_STYLE if style == "puzzle" else REVIEW_STYLE if style == "review" else SHORT_STYLE if style == "short" else
               "You are a friendly, direct chess coach talking to the player as \"you\". Turn the facts into one or two short sentences "
               "(at most 45 words) that explain the idea: what the move does wrong or right and why it matters. ") +
              "Use only the facts: do not mention any move, square, piece placement or number that is not in them, and do not guess. "
@@ -614,7 +620,7 @@ def coach_line(key, llm, facts, fens=None, style=None):
               "Do not interpret a line of moves: no claims about trades, exchanges, attacks, plans or what a line achieves unless a fact says it; "
               "you may say a line is Stockfish's line. ") +
              "\"You\" is only the player; the opponent is \"your opponent\" (or Stockfish if the facts say so). "
-             "Plain text: no lists, headings, bold or quotes."
+             "Plain text: no lists, headings, bold or quotes. Never write move numbers: write Nf3, not 12. Nf3 or 12...Nf3."
              + ("\nYou can draw arrows on the player's board. After your sentences, add up to 4 lines of the form"
                 "ARROW <move> <colour>, where <move> is a move written exactly as in the facts (like Nf3 or exd5) and <colour> is "
                 "green (a good move for the player), red (the player's bad move or a threat against them) or blue (the opponent's move). "
@@ -625,7 +631,7 @@ def coach_line(key, llm, facts, fens=None, style=None):
     for _ in range(2):
         out = complete_any(key, llm, msgs) or ""
         found = ARROW_TAG.findall(out)
-        words = re.sub(r"\n{2,}", "\n", ARROW_TAG.sub("", out)).strip()
+        words = MOVE_NO.sub("", re.sub(r"\n{2,}", "\n", ARROW_TAG.sub("", out))).strip()
         bad = unsupported(words, text)
         if words and not bad:
             return {"text": words, "arrows": coach_arrows(found, text, fens) if draw else []}

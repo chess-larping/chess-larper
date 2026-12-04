@@ -4,7 +4,7 @@ from your own mistakes.
 Numbers used (all standard, none secret):
   win %      = 50 + 50 * (2 / (1 + exp(-0.00368208 * cp)) - 1)       (Lichess's curve)
   accuracy   = 103.1668 * exp(-0.04354 * win% lost) - 3.1669         (Lichess's curve)
-  game rating = 2840 - 1300 * ln(average win % lost per move, each move capped at 30)          (a rough fit, labelled as such)
+  game rating = 5560 - 2680 * ln(average win % lost per move, each move capped at 30), between 100 and 3200          (a rough fit, labelled as such)
                 counting only your non-book moves while the game was still open (best move's win chance 10-90%):
                 in a won or lost position every move is easy or hopeless, and that would make a weak opponent's
                 blunders inflate your number. Only the moves count, never anyone's rating. Needs 6 such moves.
@@ -64,7 +64,7 @@ def est_rating(acpl):
     return int(max(100, min(3200, 3100 * math.exp(-K_ACPL * acpl))) / 10) * 10
 
 
-PLAY_A, PLAY_B, PLAY_CAP = 2840, 1300, 30   # fitted on 62 real game sides: bias ~0. ~1.2% lost per move -> 2600, 3% -> 1410, 7% -> 310
+PLAY_A, PLAY_B, PLAY_CAP = 5560, 2680, 30   # fitted on real games: ~540 players lose ~6.5% a move, 2000-2400 ~3.5%, super-GM blitz ~2.9%, 99% games <1%
 # A move counts at most 30% lost, so one hung queen hurts the number a lot but doesn't erase the rest of the game.
 
 
@@ -74,7 +74,7 @@ def play_rating(moves, least=6):
     if len(sel) < least:
         return None
     lost = max(0.5, sum(sel) / len(sel))
-    return int(max(100, min(3000, PLAY_A - PLAY_B * math.log(lost))) / 10) * 10
+    return int(max(100, min(3200, PLAY_A - PLAY_B * math.log(lost))) / 10) * 10
 
 
 def refresh_ratings(r):
@@ -952,12 +952,82 @@ def check_move(fen, uci):
     elif m == best_m:
         after = best_cp
     else:
-        after = -ENGINE.lines(a, CHECK_NODES, multipv=1)[0][1]
+        nxt = ENGINE.lines(a, CHECK_NODES, multipv=1)[0]
+        after, reply = -nxt[1], list(nxt[2])
+    if m == best_m:
+        reply = list(pv[1:])
+    elif a.is_game_over():
+        reply = []
     loss = round(max(0.0, win_pct(best_cp) - win_pct(after)), 1) if m != best_m else 0.0
     label = quality(m == best_m, loss, best_cp, after)
-    return {"san": b.san(m), "loss": loss, "label": label, "ok": loss <= 5, "best_san": b.san(best_m), "best": best_m.uci(),
-            "white_cp": after if b.turn == chess.WHITE else -after,
-            "line": b.variation_san(pv[:6]), "wp": round(win_pct(after), 1)}
+    out = {"san": b.san(m), "loss": loss, "label": label, "ok": loss <= 5, "best_san": b.san(best_m), "best": best_m.uci(),
+           "white_cp": after if b.turn == chess.WHITE else -after,
+           "line": b.variation_san(pv[:6]), "wp": round(win_pct(after), 1),
+           "reply": a.variation_san(reply[:6]) if reply else ""}   # how the other side answers it (the punishment, for a bad move)
+    if loss > 5:
+        try:
+            out["why"] = explain(b, m, a, reply, best_m, pv)[0]
+        except Exception:   # the reasons are extra: never lose the verdict over them
+            pass
+    return out
+
+
+# ---------- what a line of moves actually does, for the Groq coach ----------
+_VAL = {chess.PAWN: 1, chess.KNIGHT: 3, chess.BISHOP: 3, chess.ROOK: 5, chess.QUEEN: 9}
+_NAME = {chess.PAWN: "pawn", chess.KNIGHT: "knight", chess.BISHOP: "bishop", chess.ROOK: "rook", chess.QUEEN: "queen", chess.KING: "king"}
+
+
+def material(b, color):
+    return sum(_VAL.get(pc.piece_type, 0) * (1 if pc.color == color else -1) for pc in b.piece_map().values())
+
+
+def moves_of(b, text):
+    """Moves of a written line like '24...Nh6 25. gxh5 Rxh8' (stops at the first one that doesn't fit the board)."""
+    t, out = b.copy(stack=False), []
+    for tok in str(text or "").replace("…", "...").split():
+        tok = tok.split(".")[-1].strip(",;")
+        if not tok:
+            continue
+        try:
+            m = t.parse_san(tok)
+        except ValueError:
+            break
+        out.append(m)
+        t.push(m)
+    return out
+
+
+def line_story(b, moves, player):
+    """Captures along a line, who makes them, and the material at the end, from `player`'s side. [] if nothing is taken."""
+    t, caps = b.copy(stack=False), []
+    for m in moves:
+        if m not in t.legal_moves:
+            break
+        cap = t.piece_at(m.to_square) or (chess.Piece(chess.PAWN, not t.turn) if t.is_en_passant(m) else None)
+        if cap:
+            who = "the player" if t.turn == player else "the opponent"
+            caps.append(f"{t.san(m)} ({who} takes the {_NAME[cap.piece_type]} on {chess.square_name(m.to_square)})")
+        t.push(m)
+    if not caps and not t.is_checkmate():
+        return []
+    d = material(t, player) - material(b, player)
+    end = ("it ends in checkmate" if t.is_checkmate() else "material ends level" if d == 0 else
+           f"the player ends {abs(d)} point{'s' if abs(d) != 1 else ''} of material {'up' if d > 0 else 'down'} compared with before the line")
+    return [f"Captures in that line: {', '.join(caps) or 'none'}; {end}."]
+
+
+def line_facts(items):
+    """[{fen, line, player: 'w'|'b', name}] -> exact capture facts per line (so the coach can't invent who wins what)."""
+    out = []
+    for it in (items or [])[:3]:
+        try:
+            b = chess.Board(str(it.get("fen")))
+            ms = moves_of(b, it.get("line"))
+            for f in line_story(b, ms, it.get("player") != "b"):
+                out.append(f.replace("that line", str(it.get("name") or "that line")[:60]))
+        except Exception:
+            continue
+    return out
 
 
 # ---------- Play & Coach: you against Stockfish, Stockfish as the coach ----------

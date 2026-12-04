@@ -34,7 +34,7 @@ nav button i { font: 600 13px var(--mono); font-style: normal; }
 nav button:hover { background: var(--panel-2); color: var(--ink); }
 nav button.on { background: var(--ink); color: var(--bg); }
 .stage { display: grid; grid-template-columns: auto minmax(320px, 1fr); gap: 24px; align-items: start; max-width: 1320px; margin: 0 auto; padding-bottom: 24px; padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)); }
-.board-wrap { --size: min(calc(100dvh - 96px), calc(100vw - 440px), 800px); width: var(--size); min-width: 300px; max-width: 100%; }
+.board-wrap { --base: min(calc(100dvh - 96px), calc(100vw - 440px), 800px); --size: clamp(240px, calc(var(--base) + var(--grow, 0px)), 1500px); width: var(--size); min-width: 300px; max-width: 100%; }
 .board { position: relative; width: 100%; aspect-ratio: 1; border-radius: 4px; overflow: hidden; user-select: none; touch-action: none; box-shadow: 0 0 0 1px var(--line); }
 .squares { position: absolute; inset: 0; display: grid; grid-template: repeat(8, 1fr) / repeat(8, 1fr); }
 .sq { position: relative; }
@@ -156,7 +156,7 @@ details summary { cursor: pointer; }
   .side { height: auto; min-height: 0; }
   .side .panel { overflow: visible; padding-right: 0; }
   .stage { grid-template-columns: minmax(0, 1fr); gap: 14px; }
-  .board-wrap { --size: min(calc(100vw - 32px), 640px, max(300px, calc(100dvh - 110px))); margin: 0 auto; min-width: 0; }
+  .board-wrap { --base: min(calc(100vw - 32px), 640px, max(300px, calc(100dvh - 110px))); --size: clamp(240px, calc(var(--base) + var(--grow, 0px)), 1500px); margin: 0 auto; min-width: 0; }
   .brand { font-size: 19px; }
   nav button { padding: 6px 9px; font-size: 14px; }
 }
@@ -240,9 +240,15 @@ nav button i { font: 700 12px var(--mono); color: var(--muted); }
 #moreBtn.on { background: none; color: #fff; }
 .more-menu { position: static; background: none; border: 0; box-shadow: none; padding: 0; min-width: 0; }
 .more-menu button { font-size: 14px; font-weight: 600; padding: 7px 10px 7px 42px; }
-.stage, body.wide .stage { margin-left: 168px; max-width: none; padding-top: 18px; padding-left: 24px; padding-right: 24px; justify-content: center; grid-template-columns: auto minmax(340px, 470px); }
+.stage, body.wide .stage { margin-left: 168px; max-width: none; padding-top: 18px; padding-left: 24px; padding-right: 24px; justify-content: center; grid-template-columns: auto minmax(300px, 470px); }
+.bsize { display: inline-flex; align-items: center; gap: 2px; margin-left: auto; margin-right: 12px; }
+.bsize button { min-width: 34px; min-height: 30px; border: 1px solid var(--line); background: var(--panel-2); border-radius: 6px; font-weight: 800; }
+.board-wrap { position: relative; }
+.bgrip { position: absolute; right: -6px; bottom: 30px; width: 30px; height: 30px; cursor: nwse-resize; touch-action: none; z-index: 6;
+  background: linear-gradient(135deg, transparent 45%, var(--muted) 45%, var(--muted) 52%, transparent 52%, transparent 64%, var(--muted) 64%, var(--muted) 71%, transparent 71%); opacity: .7; }
+.bgrip:hover { opacity: 1; }
 body.wide .stage { grid-template-columns: minmax(0, 1120px); }
-.board-wrap { --size: min(calc(100dvh - 132px), calc(100vw - 168px - 470px - 110px), 860px); width: calc(var(--size) + 30px); }
+.board-wrap { --base: min(calc(100dvh - 132px), calc(100vw - 168px - 470px - 110px), 860px); --size: clamp(240px, calc(var(--base) + var(--grow, 0px)), 1500px); width: calc(var(--size) + 30px); }
 .board-row { display: grid; grid-template-columns: 22px var(--size); gap: 8px; }
 .board-row.noeval { grid-template-columns: 0 var(--size); gap: 0; }
 .board { border-radius: 3px; box-shadow: none; }
@@ -451,7 +457,7 @@ body.wide .card, body.wide .tile, body.wide .area { background: var(--panel); }
   .more { margin: 0; padding: 0; border: 0; }
   .more-menu { position: absolute; background: var(--panel); padding: 6px; border-radius: 8px; }
   .stage, body.wide .stage { margin-left: 0; grid-template-columns: minmax(0, 1fr); padding: 10px; }
-  .board-wrap { --size: min(calc(100vw - 52px), 640px); width: calc(var(--size) + 30px); margin: 0 auto; }
+  .board-wrap { --base: min(calc(100vw - 52px), 640px); --size: clamp(240px, calc(var(--base) + var(--grow, 0px)), 1500px); width: calc(var(--size) + 30px); margin: 0 auto; }
   .side { height: auto; }
 }
 @media (prefers-reduced-motion: reduce) { .piece { transition: none; } .sq.hint::after, .badge span { animation: none; } }
@@ -497,8 +503,10 @@ body.wide .card, body.wide .tile, body.wide .area { background: var(--panel); }
         <span><i style="background:var(--plan)"></i>plan</span>
         <span><i style="background:var(--brilliant)"></i>suggested</span>
       </div>
+      <span class="bsize" aria-label="Board size"><button id="bsMinus" aria-label="Smaller board" title="Smaller board">−</button><button id="bsPlus" aria-label="Bigger board" title="Bigger board">+</button></span>
       <button class="textbtn" id="flip">Flip board</button>
     </div>
+    <div class="bgrip" id="bGrip" title="Drag to resize the board" aria-hidden="true"></div>
   </div>
   <div class="side">
     <section class="panel" id="panel" aria-live="polite"></section>
@@ -2108,6 +2116,7 @@ document.addEventListener("click", e => {
   if (b.id === "moreBtn") { const m = $("moreMenu"); m.hidden = !m.hidden; b.setAttribute("aria-expanded", String(!m.hidden)); return; }
   if (b.dataset.mode) { setMode(b.dataset.mode); return; }
   if (view.onClick && view.onClick(b)) return;
+  if (b.id === "bsMinus" || b.id === "bsPlus") { boardGrow((store.boardGrow || 0) + (b.id === "bsPlus" ? 60 : -60)); return; }
   if (b.id === "flip") {
     board.flip();
     const t = $("pTop"), bt = $("pBot"), th = t.innerHTML, tv = t.hidden;
@@ -2238,6 +2247,22 @@ function doReveal() {
 document.addEventListener("change", e => {
   if (e.target.id === "openSel") openLesson(e.target.value, 0, "learn");
 });
+function boardGrow(px) {
+  const wrap = document.querySelector(".board-wrap");
+  const base = ($("board").offsetWidth || 500) - (store.boardGrow || 0);
+  store.boardGrow = Math.round(Math.max(240 - base, Math.min(1500 - base, px)));
+  wrap.style.setProperty("--grow", store.boardGrow + "px");
+  save();
+}
+(() => {
+  const wrap = document.querySelector(".board-wrap"), grip = $("bGrip");
+  if (store.boardGrow) wrap.style.setProperty("--grow", store.boardGrow + "px");
+  let start = null;
+  grip.addEventListener("pointerdown", e => { e.preventDefault(); grip.setPointerCapture(e.pointerId); start = { x: e.clientX, y: e.clientY, g: store.boardGrow || 0 }; });
+  grip.addEventListener("pointermove", e => { if (start) boardGrow(start.g + Math.max(e.clientX - start.x, e.clientY - start.y)); });
+  const end = () => { start = null; };
+  grip.addEventListener("pointerup", end); grip.addEventListener("pointercancel", end);
+})();
 document.addEventListener("keydown", e => {
   if (e.target.matches("input, select, textarea")) return;
   if (view && view.kind === "coach" && (e.key === " " || e.key === "Enter") && view.phase === "reviewed" && !e.target.matches("button")) { e.preventDefault(); run++; coachModelMove(view); return; }

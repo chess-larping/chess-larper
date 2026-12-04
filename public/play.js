@@ -336,8 +336,25 @@ function playTheir(v, i) {
                `Stockfish's line after the punishing move: ${my.best_line}.`]);
 }
 const SAY_CACHE = new Map();
+const SAY_LS = "dx.say";
+try { for (const [k, d] of JSON.parse(localStorage.getItem(SAY_LS) || "[]")) SAY_CACHE.set(k, d); } catch (e) {}
+function sayKeep(key, d) {
+  SAY_CACHE.set(key, d);
+  if (!key.startsWith("rv")) return;
+  try {
+    const all = [...SAY_CACHE].filter(([k]) => k.startsWith("rv")).slice(-400);
+    localStorage.setItem(SAY_LS, JSON.stringify(all));
+  } catch (e) {}
+}
+async function sayFetch(facts, opts = {}) {
+  if (opts.cache && SAY_CACHE.has(opts.cache)) return SAY_CACHE.get(opts.cache);
+  const d = await api("/api/coach/say", { facts, fens: opts.fens || [board.pos.fen()], lines: opts.lines || null, style: opts.style || null,
+    model: ($("askModel") && $("askModel").value) || null });
+  if (opts.cache && d && d.text) sayKeep(opts.cache, d);
+  return d;
+}
 async function coachSay(el, facts, keep, opts = {}) {
-  if (!el) return;
+  if (!el || !groqKey()) return;
   const id = run, tag = String(Math.random()), pos0 = board.pos;
   el.dataset.say = tag;
   const old = el.querySelector(".pl-say"); if (old) old.remove();
@@ -360,10 +377,7 @@ async function coachSay(el, facts, keep, opts = {}) {
     if (id !== run || el.dataset.say !== tag || !el.isConnected) return;
   }
   let d;
-  try {
-    d = await api("/api/coach/say", { facts, fens: opts.fens || [board.pos.fen()], style: opts.style || null, model: ($("askModel") && $("askModel").value) || null });
-    if (opts.cache && d && d.text) SAY_CACHE.set(opts.cache, d);
-  } catch (e) { d = null; }
+  try { d = await sayFetch(facts, opts); } catch (e) { d = null; }
   if (id !== run || el.dataset.say !== tag || !el.isConnected) return;
   show(d);
 }
