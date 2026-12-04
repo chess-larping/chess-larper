@@ -79,8 +79,20 @@ def side_accuracy(moves, color, keep=None):
     """A side's accuracy: the mean of its moves' accuracies averaged with their harmonic mean (so one disaster counts but
     does not wipe out a game). keep: only moves for which it is true."""
     # Every move counts the same (the volatility weights in move_weights were tried and read ~5 points below chess.com
-    # for the player, so they are not used).
-    return accuracy([m["acc"] for m in moves if m["color"] == color and (keep is None or keep(m)) and m.get("acc") is not None])
+    # for the player, so they are not used). Like chess.com, accuracy is how close your CHOICES were to the engine's:
+    # a forced move (the only legal one) is no choice, so it doesn't count.
+    return accuracy([m["acc"] for m in moves if m["color"] == color and (keep is None or keep(m)) and m.get("acc") is not None
+                     and not _forced(m)])
+
+
+def _forced(m):
+    """The move was the only legal one (worked out once from the position and kept with the move)."""
+    if "forced" not in m:
+        try:
+            m["forced"] = chess.Board(m["fen"]).legal_moves.count() == 1
+        except Exception:
+            m["forced"] = False
+    return m["forced"]
 
 
 def est_rating(acpl):
@@ -849,7 +861,7 @@ def area_moves(r):
     }
 
 
-REPORT_VERSION = 2   # bump when the report's rules change, so saved reports are rebuilt
+REPORT_VERSION = 3   # bump when the report's rules change, so saved reports are rebuilt
 
 
 def _reviews_stamp(user):
@@ -961,7 +973,7 @@ def report(user, games=None, target=None, current=None):
 
     out = {
         "games": games_n, "moves": n, "acpl": round(acpl), "est_rating": est, "current": current,
-        "accuracy": accuracy([m["acc"] for _, m in you_moves]),
+        "accuracy": accuracy([m["acc"] for _, m in you_moves if not _forced(m)]),
         "record": {"win": outcome["win"], "draw": outcome["draw"], "loss": outcome["loss"]},
         "counts": {k: counts.get(k, 0) for k in LABELS}, "per_game": {k: round(counts.get(k, 0) / games_n, 2) for k in LABELS},
         "areas": areas, "phases": phase_out, "openings": open_out[:12], "trend": trend,
