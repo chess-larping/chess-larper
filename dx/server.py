@@ -161,6 +161,25 @@ def create_app(args):
              "coachold", "openings", "judge", "find", "finish"}
     SCRIPTS = {"games.js", "repertoire.js", "play.js", "puzzles.js", "analysis.js", "account.js"}
 
+    ENGINE_FILES = {"stockfish-19-lite-single.js": "text/javascript", "stockfish-19-lite-single.wasm": "application/wasm",
+                    "stockfish-19-lite.js": "text/javascript", "stockfish-19-lite.wasm": "application/wasm"}
+
+    @app.after_request
+    def isolate(r):
+        """Cross-origin isolation, so the browser can run Stockfish on several cores (as on the website)."""
+        r.headers.setdefault("Cross-Origin-Opener-Policy", "same-origin")
+        r.headers.setdefault("Cross-Origin-Embedder-Policy", "require-corp")
+        return r
+
+    @app.get("/engine/<name>")
+    def engine_file(name):
+        """Stockfish for the browser (stockfish.js, GPL-3.0, see engine/Copying.txt): reviews run on the visitor's device."""
+        if name not in ENGINE_FILES:
+            return jsonify({"error": "not found"}), 404
+        r = send_file(os.path.join(HERE, "engine", name), mimetype=ENGINE_FILES[name])
+        r.headers["Cache-Control"] = "public, max-age=604800"
+        return r
+
     @app.get("/<page>")
     def page_route(page):
         """Clean addresses (/puzzles, /review…): every page is the same app, which opens the right screen.
@@ -218,6 +237,13 @@ def create_app(args):
             rating = {}
         return {"user": user, "games": out, "ratings": rating}
 
+    def take_evals(user, known, d):
+        """The page's own Stockfish did the work: keep its numbers so the review only has to label the moves."""
+        depth = "deep" if d.get("deep") else "quick"
+        for gid, ev in list((d.get("evals") or {}).items())[:5]:
+            if gid in known and ev and not deep.load(user, gid):
+                deep.save_partial(user, gid, depth, deep.take_evals(known[gid], ev))
+
     @app.post("/api/analyse")
     @guarded
     def analyse(d):
@@ -228,6 +254,7 @@ def create_app(args):
         picked = [known[i] for i in ids if i in known]
         if len(picked) != len(ids):
             raise ValueError("Some of those games are not in your recent chess.com games.")
+        take_evals(user, known, d)
         if args.hosted or getattr(args, "inline", False):   # one game per request; the page sends the rest again
             budget = max(8.0, min(40.0, float(d.get("budget") or 40)))
             return deep.QUEUE.inline_run(user, picked, "deep" if d.get("deep") else "quick", budget)
@@ -387,7 +414,8 @@ def create_app(args):
         """A pasted PGN gets the full Game Review. Asked again with the same PGN it carries on (serverless) or reports progress."""
         user = user_of(d)
         s = deep.pgn_summary(d.get("pgn"), d.get("user"), d.get("side"))
-        if args.hosted:
+        take_evals(user, {s["id"]: s}, {**d, "evals": {s["id"]: d.get("evals")}} if d.get("evals") else d)
+        if args.hosted or getattr(args, "inline", False):
             budget = max(8.0, min(40.0, float(d.get("budget") or 40)))
             return {"id": s["id"], **deep.QUEUE.inline_run(user, [s], "deep" if d.get("deep") else "quick", budget)}
         deep.QUEUE.add(user, [s], "deep" if d.get("deep") else "quick", first=True)

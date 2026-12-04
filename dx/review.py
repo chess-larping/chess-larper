@@ -264,7 +264,7 @@ def quality(is_best, loss, cp_best, cp_after):
     return "good"
 
 
-BRILL_V = 8   # version of the brilliant rule; stored reviews are relabelled once when it changes
+BRILL_V = 9   # version of the brilliant rule; stored reviews are relabelled once when it changes
 
 
 def is_brilliant(p):
@@ -274,10 +274,10 @@ def is_brilliant(p):
     win may exist (+15 instead of +9 costs ~2-5%), so up to 5% below the best is fine."""
     if not p.get("sac") or p["wp_after"] < 40 or p["loss"] > (5 if p["wp_after"] >= 90 else 2):
         return False
-    # chess.com: "you should not be completely winning even if you hadn't found the move": the best other move
-    # (the second-best when this one is the best) must not already be winning outright
-    alt = p["wp_best"] - p.get("gap", 0) if p.get("is_best") else p["wp_best"]
-    return alt < WON
+    # chess.com: "you should not be completely winning even if you hadn't found the move". Read by the engine score
+    # this would rule out Rxf6 in GothamChess-souhardo (Bxf6 was +15.7), which chess.com calls brilliant; read by
+    # material (already a rook or more up, see is_sac) it matches chess.com on every game checked.
+    return p["wp_best"] < WON or p["wp_after"] >= WON
 
 
 def is_sac(b, m):
@@ -288,6 +288,8 @@ def is_sac(b, m):
         return False
     color = b.turn
     before = mine.balance(b, color)
+    if before >= 5:
+        return False   # already a rook or more up: "completely winning even without the move" (chess.com), so no brilliant
     after = mine.settled_after(b, m, color)
     if after > before - 1 or not offers_piece(b, m):
         return False
@@ -321,7 +323,7 @@ def offers_piece(b, m):
     return False
 
 
-LABEL_V = 2   # version of the label rules; stored reviews are relabelled once when it changes
+LABEL_V = 3   # version of the label rules; stored reviews are relabelled once when it changes
 
 
 def relabel_all(r):
@@ -458,6 +460,38 @@ def _ev_out(ev):
 
 def _ev_in(ev):
     return None if ev is None else [(chess.Move.from_uci(m), cp, [chess.Move.from_uci(x) for x in pv]) for m, cp, pv in ev]
+
+
+def take_evals(summary, evals):
+    """Evaluations the page's own Stockfish worked out (in the browser), kept as far as they fit the game: each one has
+    to be a legal line from that position. The server works out whatever is missing or doesn't fit."""
+    plies, final = plies_of(summary["pgn"])
+    boards = [p["board"] for p in plies] + [final]
+    out = []
+    for b, ev in zip(boards, evals if isinstance(evals, list) else []):
+        if b.is_game_over():
+            out.append(None)
+            continue
+        lines = []
+        try:
+            for m, cp, pv in (ev or [])[:2]:
+                m = chess.Move.from_uci(m)
+                if m not in b.legal_moves:
+                    raise ValueError
+                walk, line = b.copy(stack=False), []
+                for x in [m.uci()] + list(pv or [])[1:30]:
+                    x = chess.Move.from_uci(x)
+                    if x not in walk.legal_moves:
+                        break
+                    line.append(x)
+                    walk.push(x)
+                lines.append((m, max(-MATE, min(MATE, int(cp))), line))
+        except (ValueError, TypeError):
+            break
+        if not lines:
+            break
+        out.append(lines)
+    return out
 
 
 def _partial_key(user, gid, depth):
@@ -793,7 +827,8 @@ class Queue:
                 self.current.update(done=done, total=total)
                 self.current["cps"].append(cp)
             try:
-                store(user, s["id"], analyse_game(s, depth, prog))
+                store(user, s["id"], analyse_game(s, depth, prog, done=load_partial(user, s["id"], depth)))
+                drop_partial(user, s["id"], depth)
             except Exception as e:  # keep the queue going; the game shows the error
                 self.errors[s["id"]] = f"{type(e).__name__}: {e}"
 

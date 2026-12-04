@@ -275,11 +275,17 @@ async function lookReview(user, id, say, prog = () => {}) {
   say("Stockfish is reviewing it… (a game takes about a minute)");
   const ask = async () => {
     for (let f = 0; ; f++) {
-      try { return await api("/api/analyse", { user, ids: [id], deep, budget: 12 }); }
+      try { return await api("/api/analyse", { user, ids: [id], deep, budget: ev ? 40 : 12, evals: ev ? { [id]: ev } : undefined }); }
       catch (e) { if (f >= 3) throw e; say("Still reviewing… (the server needed another go)"); await new Promise(r => setTimeout(r, 1500)); }
     }
   };
+  let ev = null;
+  try {
+    const g = await api("/api/game/pgn", { user, id });
+    ev = await beEvals(g.pgn, deep, { id, done: 0, total: 1, cps: [] }, c => { say(`Stockfish is reviewing it… ${Math.round(100 * c.done / c.total)}%`); prog(c); });
+  } catch (e) {}
   let s = await ask();
+  ev = null;
   for (let k = 0; k < 60; k++) {
     if (s.inline) {
       if (!s.current && !(s.queued || []).length) break;
@@ -302,7 +308,10 @@ async function lookReview(user, id, say, prog = () => {}) {
 async function reviewPgn(pgn, side, say, prog = () => {}, onId = () => {}) {
   const body = { user: CC().user, pgn, side: side || "", deep: !!CC().deep, budget: 12 };
   say("Reading the game…");
-  let s = await api("/api/import_pgn", body), fails = 0;
+  const ev = await beEvals(pgn, body.deep, { id: null, done: 0, total: 1, cps: [] },
+    c => { say(`Stockfish is reviewing it… ${Math.round(100 * c.done / c.total)}%`); prog(c); });
+  if (ev) body.budget = 40;
+  let s = await api("/api/import_pgn", ev ? { ...body, evals: ev } : body), fails = 0;
   const id = s.id;
   onId(id);
   for (let k = 0; k < 80; k++) {
@@ -325,6 +334,110 @@ async function reviewPgn(pgn, side, say, prog = () => {}, onId = () => {}) {
   delete G.reviews[id];
   return id;
 }
+const BE = { ready: null, threads: 1, broken: false, queue: Promise.resolve(), MATE: 10000 };
+function beBoot(mt) {
+  return new Promise((res, rej) => {
+    let w;
+    try { w = new Worker(`/engine/stockfish-19-lite${mt ? "" : "-single"}.js`); } catch (e) { return rej(e); }
+    const threads = mt ? Math.max(2, Math.min(8, (navigator.hardwareConcurrency || 4) - 1)) : 1;
+    const fail = e => { clearTimeout(to); try { w.terminate(); } catch (x) {} rej(e instanceof Error ? e : new Error("the engine didn't start")); };
+    const to = setTimeout(() => fail(new Error("the engine took too long to start")), 20000);
+    w.onerror = fail;
+    w.onmessage = e => {
+      const s = String(e.data);
+      if (s === "uciok") {
+        if (threads > 1) w.postMessage(`setoption name Threads value ${threads}`);
+        w.postMessage("setoption name Hash value 32");
+        w.postMessage("setoption name MultiPV value 2");
+        w.postMessage("isready");
+      } else if (s === "readyok") { clearTimeout(to); w.onmessage = null; w.onerror = null; BE.threads = threads; res(w); }
+    };
+    w.postMessage("uci");
+  });
+}
+function beStart() {
+  if (BE.broken) return Promise.reject(new Error("no engine on this device"));
+  if (!BE.ready) {
+    const ok = typeof Worker !== "undefined" && typeof WebAssembly !== "undefined";
+    const mt = ok && self.crossOriginIsolated && typeof SharedArrayBuffer !== "undefined" && (navigator.hardwareConcurrency || 1) > 2;
+    BE.ready = !ok ? Promise.reject(new Error("no engine on this device"))
+      : beBoot(mt).catch(e => mt ? beBoot(false) : Promise.reject(e));
+    BE.ready.catch(() => { BE.broken = true; BE.ready = null; });
+  }
+  return BE.ready;
+}
+function beLines(w, fen, nodes) {
+  return new Promise((res, rej) => {
+    const best = {};
+    const to = setTimeout(() => { w.onmessage = null; rej(new Error("the engine stopped answering")); }, 30000);
+    w.onmessage = e => {
+      const s = String(e.data);
+      if (s.startsWith("info ") && s.includes(" pv ")) {
+        const k = +((s.match(/ multipv (\d+)/) || [])[1] || 1), sc = s.match(/ score (cp|mate) (-?\d+)/);
+        if (!sc) return;
+        const n = +sc[2], cp = sc[1] === "cp" ? n : n > 0 ? BE.MATE - n : -BE.MATE - n;
+        const pv = s.split(" pv ")[1].trim().split(/\s+/);
+        best[k] = [pv[0], cp, pv];
+      } else if (s.startsWith("bestmove")) {
+        clearTimeout(to); w.onmessage = null;
+        res(Object.keys(best).sort((a, b) => a - b).map(k => best[k]).slice(0, 2));
+      }
+    };
+    w.postMessage(`position fen ${fen}`);
+    w.postMessage(`go nodes ${nodes}`);
+  });
+}
+function pgnPositions(pgn) {
+  const fen = /\[SetUp "1"\]/.test(pgn || "") ? pgnTag(pgn, "FEN") : "";
+  const out = [new Pos(fen || undefined)];
+  for (const tok of pgnSans(pgn)) {
+    const p = out[out.length - 1], m = p.fromSan(tok.replace(/^0-0-0$/, "O-O-O").replace(/^0-0$/, "O-O"));
+    if (!m) break;
+    out.push(p.play(m));
+  }
+  return out;
+}
+function beEvals(pgn, deep, cur, prog = () => {}) {
+  const run = async () => {
+    let w;
+    try { w = await beStart(); } catch (e) { return null; }
+    const ps = pgnPositions(pgn), strong = BE.threads >= 3;
+    const nodes = deep ? (strong ? 1500000 : 500000) : (strong ? 300000 : 120000);
+    const evals = [];
+    Object.assign(cur, { done: 0, total: ps.length, cps: [], local: true });
+    try {
+      for (const p of ps) {
+        let ev = null, cp;
+        if (!p.moves().length) cp = p.inCheck() ? (p.white ? -BE.MATE : BE.MATE) : 0;
+        else { ev = await beLines(w, p.fen(), nodes); if (!ev.length) break; cp = p.white ? ev[0][1] : -ev[0][1]; }
+        evals.push(ev);
+        cur.cps.push(cp);
+        cur.done = evals.length;
+        prog(cur);
+      }
+    } catch (e) {
+      try { w.terminate(); } catch (x) {}
+      BE.ready = null;
+    }
+    return evals.length ? evals : null;
+  };
+  const p = BE.queue.then(run, run);
+  BE.queue = p.catch(() => {});
+  return p;
+}
+async function submitEvals(user, id, deep, evals) {
+  for (let f = 0; ; f++) {
+    try {
+      let s = await api("/api/analyse", { user, ids: [id], deep: !!deep, budget: 40, evals: { [id]: evals } });
+      for (let k = 0; s.inline && (s.current || (s.queued || []).length) && k < 20; k++)
+        s = await api("/api/analyse", { user, ids: [id], deep: !!deep, budget: 40 });
+      if (s.errors && s.errors[id]) throw new Error(s.errors[id]);
+      if (!s.inline) { G.status = s; pollStatus(); await waitQueue([id]); }
+      delete G.reviews[id];
+      return;
+    } catch (e) { if (f >= 2) throw e; await new Promise(r => setTimeout(r, 1500)); }
+  }
+}
 function liveStart(o) {
   const L = G.live = Object.assign({ done: false, error: null, cur: null, over: false }, o);
   if (L.id) delete G.reviews[L.id];
@@ -342,7 +455,26 @@ async function waitQueue(ids) {
     if (!(s.current && ids.includes(s.current.id)) && !ids.some(i => (s.queued || []).includes(i))) return;
   }
 }
-const runIds = (ids, deep) => async () => { if (await analyse(ids, deep, { budget: 12 }) === "queued") await waitQueue(ids); };
+const runIds = (ids, deep) => async L => {
+  const user = CC().user;
+  for (let i = 0; i < ids.length; i++) {
+    const id = ids[i], cur = { id, done: 0, total: 1, cps: [] };
+    G.status = { current: cur, queued: ids.slice(i + 1), errors: {} };
+    if (view.kind === "games") paintGames();
+    let g = null, ev = null;
+    try { g = await api("/api/game/pgn", { user, id }); } catch (e) {}
+    if (g) ev = await beEvals(g.pgn, deep, cur);
+    if (!ev) {
+      const rest = ids.slice(i);
+      if (await analyse(rest, deep, { budget: 12 }) === "queued") await waitQueue(rest);
+      return;
+    }
+    await submitEvals(user, id, deep, ev);
+    refreshAfterAnalysis();
+  }
+  G.status = { current: null, queued: [], errors: {} };
+  if (view.kind === "games") paintGames();
+};
 function liveReview(id) { liveStart({ id, run: runIds([id], CC().deep) }); }
 function liveBatch(ids, back) {
   if (!ids.length) return;
@@ -377,7 +509,7 @@ async function liveGame(v, id) {
   const name = (n, e) => `<b>${esc(n || "?")}</b> <span class="small">${e ? `(${e})` : ""}</span>`;
   $("lvPlayers").innerHTML = g ? `${name(g.white, g.white_elo)}<span>vs</span>${name(g.black, g.black_elo)}` : "";
   if (L.ids) $("lvHd").textContent = `Stockfish is reviewing game ${Math.max(1, L.ids.indexOf(id) + 1)} of ${L.ids.length}…`;
-  v.shown = 0; v.prevHave = 0; v.lastGrowT = 0; v.int = 0; v.speed = 0; v.finish = false;
+  v.shown = 0; v.prevHave = 0; v.lastGrowT = 0; v.int = 0; v.speed = 0; v.finish = false; v.shownK = -1;
   if ($("lvGraph")) $("lvGraph").innerHTML = liveGraph(v.line.length - 1);
 }
 async function startLive(v) {
@@ -403,13 +535,15 @@ async function startLive(v) {
       return;
     }
     const n = v.line.length - 1;
-    if (v.k >= n) { if (++v.hold > 4) { v.k = 0; v.hold = 0; } } else v.k++;
-    const it = v.line[v.k];
-    board.set(it.pos, { last: it.m ? [it.m.from, it.m.to] : null });
-    $("lvMove").textContent = v.k ? `${Math.ceil(v.k / 2)}${v.k % 2 ? "." : "..."} ${it.san}` : "Start";
     const cur = (sc && sc.id === v.gid ? sc : null) || (L.cur && (!L.cur.id || !v.gid || L.cur.id === v.gid || L.cur.id === L.id) ? L.cur : null);
     const cps = (cur && cur.cps) || [];
     if (cps.length > v.cps.length) v.cps = cps.slice();
+    v.local = !!(cur && cur.local);
+    v.src = cur;
+    if (v.cps.length < 2) {
+      if (v.k >= n) { if (++v.hold > 4) { v.k = 0; v.hold = 0; } } else v.k++;
+      liveBoard(v, v.k);
+    }
     let pct = cur && cur.total > 1 ? cur.done / cur.total : 0;
     const B = G.batch;
     if (B && B.id === v.gid) {
@@ -419,7 +553,6 @@ async function startLive(v) {
     if (L.ids) pct = (Math.max(0, L.ids.indexOf(v.gid)) + pct) / L.ids.length;
     $("lvBar").style.width = `${Math.round(100 * pct)}%`;
     $("lvPct").textContent = `${Math.round(100 * pct)}%`;
-    v.cur = v.k;
     if (L.error) { clearInterval(v.timer); L.over = true; $("lvHd").textContent = `The review failed: ${L.error}`; return; }
     if (L.done) {
       clearInterval(v.timer);
@@ -430,6 +563,7 @@ async function startLive(v) {
     }
   };
   v.timer = setInterval(tick, 650);
+  v.fast = setInterval(() => { if (view !== v || L.over) clearInterval(v.fast); else if (L.done || L.error) tick(); }, 150);
   tick();
 }
 const LG = { W: 640, H: 110 };
@@ -444,8 +578,8 @@ async function liveFinish(v, L) {
     } catch (e) {}
   }
   const t0 = Date.now();
-  while (view === v && v.cps && v.shown < v.cps.length - 1.01 && Date.now() - t0 < 2500) await new Promise(r => setTimeout(r, 50));
-  await new Promise(r => setTimeout(r, 350));
+  while (view === v && v.cps && v.shown < v.cps.length - 1.01 && Date.now() - t0 < 1500) await new Promise(r => setTimeout(r, 40));
+  await new Promise(r => setTimeout(r, 200));
 }
 function liveGraph(n) {
   const { W, H } = LG;
@@ -459,19 +593,28 @@ function liveGraph(n) {
       <line id="lgCur" x1="0" x2="0" y1="0" y2="${H}" stroke="var(--brilliant)" stroke-width="2" vector-effect="non-scaling-stroke" opacity=".55"/>
     </svg></div>`;
 }
+function liveBoard(v, k) {
+  const it = v.line[Math.max(0, Math.min(v.line.length - 1, k))];
+  if (!it || v.shownK === k) return;
+  v.shownK = v.k = v.cur = k;
+  board.set(it.pos, { last: it.m ? [it.m.from, it.m.to] : null });
+  $("lvMove").textContent = k ? `${Math.ceil(k / 2)}${k % 2 ? "." : "..."} ${it.san}` : "Start";
+}
 function liveDraw(v) {
   const { W, H } = LG;
   let last = performance.now();
   const frame = now => {
     if (view !== v || !$("lgLine")) return;
     const dt = Math.min(0.1, (now - last) / 1000); last = now;
+    if (!v.finish && v.src && v.src.cps && v.src.cps.length > (v.cps || []).length) v.cps = v.src.cps.slice();
     const n = Math.max(1, v.line.length - 1), cps = v.cps || [];
     const have = Math.max(0, cps.length - 1);
     if (have > (v.prevHave || 0)) {
       const t = now, inline = !!(G.batch && G.batch.id === v.gid) || !!(G.live && G.live.cur);
       if (v.lastGrowT) v.int = v.int ? 0.5 * v.int + 0.5 * (t - v.lastGrowT) : t - v.lastGrowT;
       v.lastGrowT = t; v.prevHave = have;
-      const span = v.finish ? 0.8 : Math.max(0.6, Math.min(14, (v.int || (inline ? 12000 : 1200)) / 1000));
+      const span = v.finish ? 0.8 : v.local ? Math.max(0.1, Math.min(2, (v.int || 150) / 1000))
+        : Math.max(0.6, Math.min(14, (v.int || (inline ? 12000 : 1200)) / 1000));
       v.speed = Math.max(0.5, (have - v.shown) / span);
     }
     if (have > v.shown) v.shown = Math.min(have, v.shown + (v.speed || 2) * dt);
@@ -490,6 +633,7 @@ function liveDraw(v) {
       $("lgArea").setAttribute("d", `M0 ${H} L` + pts.map(p => `${p[0].toFixed(1)} ${p[1].toFixed(1)}`).join(" L") + ` L${tipX.toFixed(1)} ${H} Z`);
       $("lgHead").setAttribute("x1", tipX); $("lgHead").setAttribute("x2", tipX);
     }
+    if (cps.length > 1) liveBoard(v, Math.round(v.shown));
     const cx = x(v.cur || 0);
     $("lgCur").setAttribute("x1", cx); $("lgCur").setAttribute("x2", cx);
     requestAnimationFrame(frame);
