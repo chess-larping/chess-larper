@@ -373,7 +373,7 @@ function reviewShow(v) {
   const title = `<div class="rv-head">${v.page === "moves" ? `<button class="textbtn" data-g="summary" aria-label="Back to the summary">‹</button>` : ""}
       <span class="star">★</span><span>Game Review</span>${CC().lastReviewUser ? `<span class="small" style="margin-left:auto">${esc(CC().lastReviewUser)}'s game · not counted for you</span>` : ""}</div>`;
   if (v.page === "summary") {
-    const yourSt = v.you ? s.you : s.opp;
+    const yourSt = s.you;
     const res = g.outcome === "win" ? "You won" : g.outcome === "loss" ? "You lost" : "A draw";
     const worst = s.moments.worst.length;
     const bubble = `<div class="hd">${res} (${esc(g.how)}).</div>

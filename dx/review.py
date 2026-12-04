@@ -227,14 +227,58 @@ def quality(is_best, loss, cp_best, cp_after):
     return "good"
 
 
-BRILL_V = 3   # version of the brilliant rule; stored reviews are relabelled once when it changes
+BRILL_V = 6   # version of the brilliant rule; stored reviews are relabelled once when it changes
 
 
 def is_brilliant(p):
-    """Like chess.com: a sound piece sacrifice (2+ points left to be taken although a safer move existed) that is the best
-    move or close to it (at most 2% win chance below), played when you weren't already completely winning (under 90%),
-    and you are not worse off after it (40%+)."""
-    return bool(p.get("sac")) and p["loss"] <= 2 and p["wp_best"] < 90 and p["wp_after"] >= 40
+    """Like chess.com: a sound sacrifice (see is_sac) that is the best move or close to it (at most 2% win chance below),
+    after which you are not worse off (40%+). In a won position it also counts (chess.com gives it there too, e.g. an
+    exchange sacrifice that keeps the win), as long as the position stays won (still 90%+ after it); there a cleaner
+    win may exist (+15 instead of +9 costs ~2-5%), so up to 5% below the best is fine."""
+    if not p.get("sac") or p["wp_after"] < 40 or p["loss"] > (5 if p["wp_after"] >= 90 else 2):
+        return False
+    return p["wp_best"] < 90 or p["wp_after"] >= 90
+
+
+def is_sac(b, m):
+    """Material given up on purpose: after the captures settle you have less than before (1+ point) AND at least
+    2 points less than your best-holding alternative. So an exchange sacrifice counts (rook for knight: -2 against
+    the safe move), and so does leaving a piece to be taken; not taking a free piece does not (you lose nothing)."""
+    if b.piece_type_at(m.from_square) == chess.KING:
+        return False
+    color = b.turn
+    before = mine.balance(b, color)
+    after = mine.settled_after(b, m, color)
+    if after > before - 1 or not offers_piece(b, m):
+        return False
+    return any(alt != m and mine.settled_after(b, alt, color) >= after + 2 for alt in b.legal_moves)
+
+
+def _hanging(b, sq, color):
+    """The piece of `color` on sq can be won: attacked, and either undefended or attacked by something cheaper."""
+    if not b.is_attacked_by(not color, sq):
+        return False
+    if not b.is_attacked_by(color, sq):
+        return True
+    v = _VAL.get(b.piece_type_at(sq), 0)
+    return any(_VAL.get(b.piece_type_at(a), 99) < v for a in b.attackers(not color, sq))
+
+
+def offers_piece(b, m):
+    """The move offers a PIECE (knight or more), as chess.com's brilliant needs, not just a pawn:
+    the moved piece goes where it can be taken and is worth 2+ more than what it took (rook takes knight: the exchange),
+    or another piece of yours is left hanging that wasn't before."""
+    color = b.turn
+    a = b.copy(stack=False)
+    a.push(m)
+    moved = _VAL.get(b.piece_type_at(m.from_square), 0)
+    took = _VAL.get(b.piece_type_at(m.to_square), 0) or (1 if b.is_en_passant(m) else 0)
+    if moved >= 3 and a.is_attacked_by(not color, m.to_square) and moved - took >= 2:
+        return True
+    for sq in a.pieces(chess.KNIGHT, color) | a.pieces(chess.BISHOP, color) | a.pieces(chess.ROOK, color) | a.pieces(chess.QUEEN, color):
+        if sq != m.to_square and _hanging(a, sq, color) and not _hanging(b, sq, color):
+            return True
+    return False
 
 
 def relabel_brilliants(r):
@@ -246,13 +290,13 @@ def relabel_brilliants(r):
             continue
         if any(o["label"] == "brilliant" for o in r["moves"][max(0, k - 8):k] if o["color"] == m["color"]):
             continue
-        if m["label"] in ("book", "miss") or m["loss"] > 2 or m["wp_best"] >= 90 or m["wp_after"] < 40:
-            if m["label"] == "brilliant" and m["loss"] > 2:
+        if m["label"] in ("book", "miss") or not is_brilliant({**m, "sac": True}):
+            if m["label"] == "brilliant":
                 m["label"], changed = quality(m["is_best"], m["loss"], m["cp_best"], m["cp_after"]), True
             continue
         b = chess.Board(m["fen"])
         mv = chess.Move.from_uci(m["uci"])
-        sac = b.piece_type_at(mv.from_square) != chess.KING and bool(mine.is_sacrifice(b, mv))
+        sac = is_sac(b, mv)
         if sac and m["label"] != "brilliant":
             m["label"], changed = "brilliant", True
         elif not sac and m["label"] == "brilliant":
@@ -428,9 +472,9 @@ def analyse_game(summary, depth="quick", progress=None, deadline=None, done=None
         }
         if m == best_m:
             rec["loss"], rec["cpl"] = 0.0, 0
-        if rec["loss"] <= 15 and wp_best < 90 and b.piece_type_at(m.from_square) != chess.KING and i >= book:
-            rec["sac"] = bool(mine.is_sacrifice(b, m))
-            if rec["sac"] and rec["loss"] > 2 and deep_checks < 3:
+        if rec["loss"] <= 15 and rec["wp_after"] >= 30 and b.piece_type_at(m.from_square) != chess.KING and i >= book:
+            rec["sac"] = is_sac(b, m)
+            if rec["sac"] and not is_brilliant(rec) and rec["loss"] <= 15 and deep_checks < 3:
                 # A sacrifice needs depth to see: the quick search often thinks it a little worse than it is.
                 # Look again ~4x deeper (a few per game at most) before calling it a slip.
                 deep_checks += 1
