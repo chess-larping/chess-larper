@@ -16,6 +16,7 @@ import urllib.request
 import chess
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+import chesscom  # noqa: E402
 import kv  # noqa: E402
 DIR = os.path.join(kv.data_dir(HERE), "puzzles")
 SEED = os.path.join(HERE, "data", "puzzles")   # puzzles shipped with the site (read-only on a host)
@@ -132,7 +133,7 @@ class Pool:
     def fetch(self, difficulty, angle="mix", nb=50):
         url = f"https://lichess.org/api/puzzle/batch/{urllib.parse.quote(angle)}?nb={nb}&difficulty={difficulty}"
         req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "application/json"})
-        with urllib.request.urlopen(req, timeout=25) as r:
+        with urllib.request.urlopen(req, timeout=6) as r:   # never keep a puzzle waiting long on Lichess
             data = json.loads(r.read().decode("utf-8"))
         new = []
         for d in data.get("puzzles", []):
@@ -159,7 +160,7 @@ class Pool:
         """Fetch another batch around this rating when few unseen ones are left (in the background unless nothing is near)."""
         diff = next(d for top, d in DIFFICULTY if rating < top)
         if wait:
-            for _ in range(150):      # a background fetch for this range may already be under way
+            for _ in range(15):       # a background fetch for this range may already be under way (wait at most 3 s)
                 if diff not in self.fetching:
                     break
                 time.sleep(0.2)
@@ -171,7 +172,7 @@ class Pool:
         def go():
             self.fetching.add(diff)
             try:
-                self.fetch(diff)
+                self.fetch(diff, random.choice(RUSH_THEMES))   # a random theme: Lichess repeats its plain batch to anonymous visitors
             except Exception as e:  # offline or rate-limited: the cached pool still works
                 print(f"Lichess puzzles: {type(e).__name__}: {e}", flush=True)
             finally:
@@ -187,7 +188,43 @@ POOL = Pool()
 
 
 # ---------------------------------------------------------------- your own mistakes
+_MINE = {}   # user -> (reviews stamp, list): your mistakes, rebuilt only after a new review
+
+
 def mine(user):
+    """Your mistakes as puzzles, cached (this server's memory, then the shared storage) until you review another game:
+    building them means reading every review, which took seconds."""
+    if not user:
+        return []
+    import review
+    import kv
+    u = chesscom.clean_user(user)
+    stamp = review.reviews_stamp(u)
+    ver = f"{review.VERSION}.{review.LABEL_V}.{review.BRILL_V}"
+    hit = _MINE.get(u)
+    if stamp and hit and hit[0] == (stamp, ver):
+        return hit[1]
+    if stamp and kv.enabled():
+        saved = kv.get_json(f"mistakes:{u}")
+        if saved and saved.get("t") == stamp and saved.get("v") == ver:
+            _MINE[u] = ((stamp, ver), saved["list"])
+            return saved["list"]
+    out = _mine_build(user)
+    stamp = review.reviews_stamp(u) or stamp   # reading may have relabelled (and re-saved) old reviews
+    if not stamp and kv.enabled():   # stored before the stamp existed: start one
+        stamp = str(time.time())
+        kv.cmd("SET", f"reviews_t:{u}", stamp)
+    if stamp:
+        _MINE[u] = ((stamp, ver), out)
+        if kv.enabled():
+            try:
+                kv.set_json(f"mistakes:{u}", {"t": stamp, "v": ver, "list": out})
+            except Exception:
+                pass
+    return out
+
+
+def _mine_build(user):
     """Your mistakes, blunders and misses from your reviewed chess.com games, as puzzles: the opponent's move, then find the best one.
     Rated roughly: puzzle ratings run higher than game ratings, so it starts from your game rating plus 400."""
     if not user:
@@ -293,7 +330,7 @@ def rush_set(seen, n=70, rng=random):
             POOL.fetch(diff, angle)
         except Exception as e:
             print(f"Lichess puzzles ({angle}/{diff}): {type(e).__name__}: {e}", flush=True)
-    for _ in range(2):
+    for _ in range(1):
         need = [(diff, rng.choice(RUSH_THEMES)) for lo, hi, diff in RUSH_BANDS if short_of(lo, hi)]
         if not need:
             break
@@ -301,7 +338,7 @@ def rush_set(seen, n=70, rng=random):
         for t in ts:
             t.start()
         for t in ts:
-            t.join(30)
+            t.join(7)
     with POOL.lock:
         pool = [p for p in POOL.items.values() if len(p["solution"]) <= 6]
     fresh = [p for p in pool if p["id"] not in seen] or pool

@@ -932,12 +932,12 @@ def reviewed(user, play=False):
     so they don't mix into the rating report."""
     folder = os.path.join(CACHE, chesscom.clean_user(user))
     out = []
-    if kv.enabled():
-        for gid in kv.members(f"reviews:{chesscom.clean_user(user)}"):
-            if play or not gid.startswith(("play-", "pgn-")):
-                r = load(user, gid)
-                if r:
-                    out.append(r)
+    if kv.enabled():   # all of them in a few round trips, not one per game
+        u = chesscom.clean_user(user)
+        gids = [g for g in kv.members(f"reviews:{u}") if play or not g.startswith(("play-", "pgn-"))]
+        for gid, r in zip(gids, kv.get_many_json([f"review:{u}:{g}" for g in gids])):
+            if r and r.get("version") == VERSION:
+                out.append(_upgrade(user, gid, r))
     elif os.path.isdir(folder):
         for f in os.listdir(folder):
             if f.endswith(".json") and (play or not f.startswith(("play-", "pgn-"))):
@@ -946,6 +946,18 @@ def reviewed(user, play=False):
                     out.append(r)
     out.sort(key=lambda r: -r["game"]["end"])
     return out
+
+
+def reviews_stamp(user):
+    """Changes whenever a game that counts (not play-/pgn-) is reviewed or relabelled: for caches built from reviewed()."""
+    u = chesscom.clean_user(user)
+    if kv.enabled():
+        return kv.cmd("GET", f"reviews_t:{u}")
+    folder = os.path.join(CACHE, u)
+    try:
+        return str(max((e.stat().st_mtime for e in os.scandir(folder) if e.name.endswith(".json")), default=0))
+    except OSError:
+        return None
 
 
 def light(r):

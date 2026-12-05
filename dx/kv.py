@@ -89,6 +89,16 @@ def get_json(key):
     return json.loads(v) if v else None
 
 
+def get_many_json(keys, chunk=10):   # reviews are big: small batches stay under the storage's size limits
+    """Many keys in a few round trips (MGET) instead of one each."""
+    out = []
+    keys = list(keys)
+    for i in range(0, len(keys), chunk):
+        for v in cmd("MGET", *keys[i:i + chunk]) or []:
+            out.append(json.loads(v) if v else None)
+    return out
+
+
 def set_json(key, value):
     cmd("SET", key, json.dumps(value))
 

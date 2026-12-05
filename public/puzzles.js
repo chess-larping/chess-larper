@@ -21,12 +21,21 @@ async function puzNext(v) {
   v.hideAsk = true;
   puzPaint(v);
   let p;
-  try { p = await api("/api/puzzle/next", { user: CC().user, mode: ps.tab, rating: ps.rating, seen: ps.seen.slice(-1000), done: ps.done }); }
+  const pre = v.pre;
+  v.pre = null;
+  if (pre && pre.tab === ps.tab && Math.abs(pre.rating - ps.rating) <= 150) {
+    try { p = await pre.req; } catch (e) { p = null; }
+    if (p && (ps.seen.includes(p.id) || (ps.done || []).includes(p.id))) p = null;
+  }
+  try { p = p || await puzFetch(ps, ps.seen); }
   catch (e) { if (id === run && view === v) { v.state = "error"; v.note = `<div class="msg bad">${esc(e.message)}</div>`; puzPaint(v); } return; }
   if (id !== run || view !== v) return;
   v.p = p;
   ps.seen = ps.seen.filter(x => x !== p.id).concat(p.id).slice(-1500);
   save();
+  const req = puzFetch(ps, ps.seen);
+  req.catch(() => {});
+  v.pre = { tab: ps.tab, rating: ps.rating, req };
   const start = new Pos(p.fen), setup = start.find(p.setup);
   const after = start.play(setup);
   v.you = after.white;
@@ -41,6 +50,9 @@ async function puzNext(v) {
     v.note = puzIntro(v) + `<div class="rp-ask"><b>Your move:</b> find the best move for ${v.you ? "White" : "Black"}.</div>`;
     puzPaint(v);
   }, 650);
+}
+function puzFetch(ps, seen) {
+  return api("/api/puzzle/next", { user: CC().user, mode: ps.tab, rating: ps.rating, seen: seen.slice(-1000), done: ps.done });
 }
 function puzName(x) { return x ? (x.real || x.name || "?") : "?"; }
 function puzReal(x) { return x ? Object.assign({}, x, { name: x.real || x.name }) : x; }
@@ -260,6 +272,7 @@ function rushSetup(v) {
   run++;
   const rs = rushStore();
   v.state = "rush-setup"; v.rush = null; v.p = null; v.hideAsk = false;
+  if (!v.rushPre) { v.rushPre = api("/api/puzzle/rush", { seen: rs.seen.slice(-3000) }); v.rushPre.catch(() => {}); }
   board.enabled = false;
   board.set(new Pos(), { last: null, arrows: [] });
   players(null, null); evalSide(null);
@@ -320,7 +333,9 @@ async function rushStart(v, kind) {
   v.state = "rush-loading";
   panel.querySelector(".bubble").innerHTML = `<div class="hd">Getting puzzles ready…</div>`;
   let d;
-  try { d = await api("/api/puzzle/rush", { seen: rs.seen.slice(-3000) }); }
+  const pre = v.rushPre;
+  v.rushPre = null;
+  try { d = pre ? await pre.catch(() => null) : null; d = d || await api("/api/puzzle/rush", { seen: rs.seen.slice(-3000) }); }
   catch (e) { if (id === run) panel.querySelector(".bubble").innerHTML = `<div class="msg bad">${esc(e.message)}</div>`; return; }
   if (id !== run || view !== v) return;
   v.rush = { kind, list: d.puzzles, k: -1, score: 0, strikes: 0, log: [], end: kind === "s" ? null : Date.now() + (+kind) * 60000, over: false };
@@ -424,6 +439,8 @@ function rushOver(v, why) {
   delete rs.live; delete rs.prevBest;
   rs.runs++;
   save();
+  v.rushPre = api("/api/puzzle/rush", { seen: rs.seen.slice(-3000) });
+  v.rushPre.catch(() => {});
   v.hideAsk = false;
   const top = R.log.filter(l => l.ok).reduce((a, l) => Math.max(a, l.r), 0);
   panel.innerHTML = `<div class="rv-head"><span class="star">✦</span><span>Puzzle Rush · ${RUSH_KINDS[R.kind][0]}</span></div>
