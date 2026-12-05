@@ -141,13 +141,24 @@ def create_app(args):
 
     def guarded(fn):
         def wrapper():
+            d = request.get_json(force=True, silent=True) or {}
+            dev = None
+            if d.get("device"):   # this page runs Stockfish itself: send it the positions instead of using ours
+                cache = d.pop("device_evals", None)
+                pin = d.pop("device_pin", None)
+                dev = {"cache": cache if isinstance(cache, dict) else {}, "pin": pin if isinstance(pin, dict) else {}, "pin_out": {}}
+            token = deep.DEVICE.set(dev)
             try:
-                return jsonify(fn(request.get_json(force=True, silent=True) or {}))
+                return jsonify(fn(d))
+            except deep.NeedEval as n:
+                return jsonify({"need": n.items[:400], "pin": {**dev["pin"], **dev["pin_out"]}})
             except ValueError as e:
                 return jsonify({"error": str(e)}), 400
             except Exception as e:
                 traceback.print_exc()
                 return jsonify({"error": f"{type(e).__name__}: {e}"}), 500
+            finally:
+                deep.DEVICE.reset(token)
         wrapper.__name__ = fn.__name__
         return wrapper
 

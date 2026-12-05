@@ -233,6 +233,7 @@ def next_puzzle(user, mode, rating, seen, done=None, rng=random):
         fresh = [p for p in fs if p["id"] not in seen]
         return rng.choice(fresh or fs)
     import ccpuzzles
+    import review
     cc = ccpuzzles.POOL
     hosted = bool(os.environ.get("VERCEL"))
     if mode == "chesscom":
@@ -246,7 +247,7 @@ def next_puzzle(user, mode, rating, seen, done=None, rng=random):
     roll = rng.random()
     if roll < 0.16:
         c = cc.near(rating, seen, 250)
-        if len(c) < 6 and not hosted:
+        if len(c) < 6 and not hosted and review.device() is None:
             cc.refill(user, games=3)
         if c:
             return rng.choice(c)

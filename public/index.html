@@ -1157,6 +1157,20 @@ const GROQ_LS = "dx.groqKey";
 function groqKey() { try { return localStorage.getItem(GROQ_LS) || ""; } catch (e) { return ""; } }
 function setGroqKey(k) { try { if (k) localStorage.setItem(GROQ_LS, k); else localStorage.removeItem(GROQ_LS); } catch (e) {} }
 async function api(path, body) {
+  body = body || {};
+  const dev = typeof beCan === "function" && beCan();
+  if (!dev) return apiOnce(path, body);
+  let b = { ...body, device: true }, evals = {};
+  for (let round = 0; ; round++) {
+    const d = await apiOnce(path, b);
+    if (!d || !d.need) return d;
+    const got = round < BE_LIM.rounds ? await beNeed(d.need) : null;
+    if (!got) return apiOnce(path, body);
+    Object.assign(evals, got);
+    b = { ...body, device: true, device_evals: evals, device_pin: d.pin || undefined };
+  }
+}
+async function apiOnce(path, body) {
   const headers = { "Content-Type": "application/json" };
   const k = groqKey();
   if (k) headers["X-Groq-Key"] = k;

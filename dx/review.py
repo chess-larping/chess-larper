@@ -10,6 +10,7 @@ Numbers used (all standard, none secret):
                 blunders inflate your number. Only the moves count, never anyone's rating. Needs 6 such moves.
 Move labels by win % lost: Excellent <= 2, Good <= 5, Inaccuracy <= 10, Mistake <= 20, Blunder > 20.
 """
+import contextvars
 import json
 import math
 import os
@@ -169,6 +170,83 @@ def clip(cp):
 
 
 # ---------- the engine ----------
+# Stockfish on the visitor's device. A request from a page that can run it sets DEVICE; then instead of using the
+# server's engine, every position the request needs is sent back to the page (NeedEval -> {"need": [...]}). The page
+# works them out and asks again with the answers in `cache`, until the request has everything. The host's CPU then
+# only does the cheap part (labels, facts), which keeps a small hosting plan within its limits.
+DEVICE = contextvars.ContextVar("device_engine", default=None)   # {"cache": {key: lines}, "pin": {...}, "pin_out": {...}}
+
+
+class NeedEval(BaseException):
+    """Positions the page's engine must work out first. A BaseException, so code that catches Exception lets it through."""
+    def __init__(self, items):
+        super().__init__(f"{len(items)} positions")
+        self.items = items
+
+
+def device():
+    return DEVICE.get()
+
+
+def device_key(fen, nodes, multipv, elo=None):
+    return f"{fen}|{int(nodes)}|{int(multipv)}|{elo or ''}"
+
+
+def _device_item(b, nodes, multipv, elo=None):
+    return {"key": device_key(b.fen(), nodes, multipv, elo), "fen": b.fen(), "nodes": int(nodes), "multipv": int(multipv),
+            **({"elo": int(elo)} if elo else {})}
+
+
+def _device_lines(b, ev):
+    """The page's answer for one position, checked: legal moves only, scores clamped, lines cut where they stop being legal."""
+    out = []
+    for m, cp, pv in (ev or [])[:6]:
+        m = chess.Move.from_uci(str(m))
+        if m not in b.legal_moves:
+            raise ValueError("the device's engine sent an illegal move")
+        walk, line = b.copy(stack=False), []
+        for x in [m.uci()] + [str(u) for u in (pv or [])[1:30]]:
+            x = chess.Move.from_uci(x)
+            if x not in walk.legal_moves:
+                break
+            line.append(x)
+            walk.push(x)
+        out.append((m, max(-MATE, min(MATE, int(cp))), line))
+    if not out:
+        raise ValueError("the device's engine sent nothing")
+    return out
+
+
+def device_need(boards, nodes, multipv=1):
+    """Ask for many positions in one go (a whole game), instead of one round trip per position."""
+    dev = DEVICE.get()
+    if dev is None:
+        return
+    want, seen = [], set()
+    for b in boards:
+        if b is None or b.is_game_over():
+            continue
+        it = _device_item(b, nodes, multipv)
+        if it["key"] not in dev["cache"] and it["key"] not in seen:
+            seen.add(it["key"])
+            want.append(it)
+    if want:
+        raise NeedEval(want)
+
+
+def device_play(b, elo):
+    """Stockfish's own strength limit, on the device: a move for the side to move at about `elo`."""
+    dev = DEVICE.get()
+    it = _device_item(b, 0, 1, elo)
+    got = dev["cache"].get(it["key"])
+    if not got:
+        raise NeedEval([it])
+    m = chess.Move.from_uci(str(got[0][0]))
+    if m not in b.legal_moves:
+        raise ValueError("the device's engine sent an illegal move")
+    return m
+
+
 class Engine:
     """One Stockfish process shared by the review queue and the drill checker, one request at a time."""
 
@@ -185,6 +263,13 @@ class Engine:
 
     def lines(self, b, nodes, multipv=2):
         """[(move, cp for the side to move, pv)] best first."""
+        dev = DEVICE.get()
+        if dev is not None:   # the page's own engine does it (see DEVICE)
+            it = _device_item(b, nodes, multipv)
+            got = dev["cache"].get(it["key"])
+            if got is None:
+                raise NeedEval([it])
+            return _device_lines(b, got)
         with self.lock:
             self._open()
             try:
@@ -539,6 +624,7 @@ def analyse_game(summary, depth="quick", progress=None, deadline=None, done=None
     n = len(plies)
     evals = [_ev_in(e) for e in (done or [])][:n + 1]   # for every position, (lines) from the mover's view
     board_at = lambda i: plies[i]["board"] if i < n else final
+    device_need([board_at(i) for i in range(len(evals), n + 1)], nodes, 2)
     for i in range(len(evals), n + 1):
         if deadline and time.time() > deadline:
             raise Unfinished(evals, n + 1, [_white_cp(board_at(k), e) for k, e in enumerate(evals)])
@@ -1139,22 +1225,33 @@ def bot_move(fen, moves, elo, rng=None):
         raise ValueError("the game is over")
     elo = max(100, min(3000, int(elo or 1500)))
     e = PLAY_ENGINE
-    with e.lock:
-        e._open()
+    if DEVICE.get() is not None:
         if elo >= SF_MIN_ELO:
-            e.e.configure({"UCI_LimitStrength": True, "UCI_Elo": elo, "Skill Level": 20})
-            res = e.e.play(b, chess.engine.Limit(time=0.25))
-            m = res.move
+            m = device_play(b, elo)
         else:
-            e.e.configure({"UCI_LimitStrength": False, "Skill Level": 0})
-            infos = e.e.analyse(b, chess.engine.Limit(nodes=20_000), multipv=min(6, b.legal_moves.count()))
-            if isinstance(infos, dict):
-                infos = [infos]
-            cand = [(i["pv"][0], i["score"].pov(b.turn).score(mate_score=MATE)) for i in infos if i.get("pv")]
-            temp = 40 + (SF_MIN_ELO - elo) * 0.3          # centipawns: about 270 at 550
+            cand = [(mv, cp) for mv, cp, _ in ENGINE.lines(b, 20_000, multipv=min(6, b.legal_moves.count()))]
+            temp = 40 + (SF_MIN_ELO - elo) * 0.3
             top = cand[0][1]
             w = [math.exp(max(-50.0, (cp - top) / temp)) for _, cp in cand]
             m = rng.choices([c[0] for c in cand], weights=w)[0]
+        e = None
+    if e is not None:
+        with e.lock:
+            e._open()
+            if elo >= SF_MIN_ELO:
+                e.e.configure({"UCI_LimitStrength": True, "UCI_Elo": elo, "Skill Level": 20})
+                res = e.e.play(b, chess.engine.Limit(time=0.25))
+                m = res.move
+            else:
+                e.e.configure({"UCI_LimitStrength": False, "Skill Level": 0})
+                infos = e.e.analyse(b, chess.engine.Limit(nodes=20_000), multipv=min(6, b.legal_moves.count()))
+                if isinstance(infos, dict):
+                    infos = [infos]
+                cand = [(i["pv"][0], i["score"].pov(b.turn).score(mate_score=MATE)) for i in infos if i.get("pv")]
+                temp = 40 + (SF_MIN_ELO - elo) * 0.3          # centipawns: about 270 at 550
+                top = cand[0][1]
+                w = [math.exp(max(-50.0, (cp - top) / temp)) for _, cp in cand]
+                m = rng.choices([c[0] for c in cand], weights=w)[0]
     san = b.san(m)
     b.push(m)
     ev = None
@@ -1195,6 +1292,17 @@ def analysis(fen, multipv=3, depth="fast", tab=None):
         return {"white_cp": 0, "state": "stalemate" if b.is_stalemate() else "draw", "lines": []}
     multipv = max(1, min(5, int(multipv or 3), b.legal_moves.count()))
     depth = depth if depth in ANALYSIS_NODES else "fast"
+    if DEVICE.get() is not None:   # the page's engine (it caps the time a search may take)
+        lines = []
+        for m, cp, pv in ENGINE.lines(b, ANALYSIS_NODES[depth], multipv=multipv):
+            wcp = cp if b.turn == chess.WHITE else -cp
+            x, sans = b.copy(stack=False), []
+            for mv in pv[:14]:
+                sans.append(x.san(mv))
+                x.push(mv)
+            mate = (MATE - abs(wcp)) * (1 if wcp > 0 else -1) if abs(wcp) >= MATE - 500 else None
+            lines.append({"uci": [mv.uci() for mv in pv[:14]], "san": sans, "white_cp": wcp, "mate": mate})
+        return {"white_cp": lines[0]["white_cp"] if lines else 0, "state": None, "lines": lines, "depth": 0}
     me = object()
     if tab:
         _latest[str(tab)[:40]] = me

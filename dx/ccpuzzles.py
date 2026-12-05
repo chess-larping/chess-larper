@@ -89,6 +89,8 @@ def mine_game(g, budget=40.0):
         b.push(m)
     t0, out, last = time.time(), [], -99
     evals = {}
+    import review
+    review.device_need(boards[SKIP_PLIES:], SCAN_NODES, 1)   # on a visitor's device: the whole game in one go
 
     def ev(i):
         if i not in evals:
@@ -189,6 +191,10 @@ class Pool:
 
     def mine_some(self, players, games=4, budget=45.0, rng=random):
         """Mine a few recent games of these players. Returns how many puzzles were added."""
+        import review
+        dev = review.device()
+        if dev is not None:
+            return self._mine_on_device(dev, players, rng)
         if self.busy:
             return 0
         self.busy = True
@@ -212,8 +218,40 @@ class Pool:
             self.busy = False
         return added
 
+    def _mine_on_device(self, dev, players, rng):
+        """Games worked out by the visitor's engine over a few round trips. The game is pinned (sent back with the
+        positions and returned by the page), so every round trip mines the same game; one with no puzzle is swapped."""
+        pin = dev["pin"] or {}
+        done, g = list(pin.get("cc_done") or [])[-10:], pin.get("cc_game")
+        for _ in range(3):
+            if not g:
+                for name in rng.sample(players, len(players)):
+                    try:
+                        arch = chesscom.fetch(f"{chesscom.API}/{name}/games/archives").get("archives", [])
+                        gs = [x for x in chesscom.fetch(arch[-1]).get("games", []) if x.get("rules") == "chess"
+                              and x.get("url") not in self.tried and x.get("url") not in done] if arch else []
+                    except chesscom.ChessComError:
+                        continue
+                    if gs:
+                        g = rng.choice(gs)
+                        break
+                if not g:
+                    return 0
+            dev["pin_out"].update(cc_game=g, cc_done=done)
+            self.tried.add(g.get("url"))
+            n = self.add(mine_game(g, budget=1e9))
+            if n:
+                return n
+            done.append(g.get("url"))
+            g = None
+        return 0
+
     def refill(self, user=None, background=True, **kw):
         """Mine a few more games (whose players are looked up in the same job, so a request never waits for chess.com)."""
+        import review
+        if review.device() is not None:   # the visitor's engine does it, in this request (never a server thread)
+            self._safe(user, **kw)
+            return
         if self.busy:
             return
         if background:
@@ -223,8 +261,11 @@ class Pool:
 
     def _safe(self, user, **kw):
         try:
-            self.mine_some(players(user), **kw)
-        except Exception as e:  # offline, chess.com busy: the pool still works
+            import review
+            dev = review.device()
+            pinned = dev is not None and (dev["pin"] or {}).get("cc_game")
+            self.mine_some([] if pinned else players(user), **kw)
+        except Exception as e:  # offline, chess.com busy: the pool still works (NeedEval is not an Exception: it goes up)
             print(f"chess.com puzzles: {type(e).__name__}: {e}", flush=True)
 
 

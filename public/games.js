@@ -335,12 +335,20 @@ async function reviewPgn(pgn, side, say, prog = () => {}, onId = () => {}) {
   delete G.reviews[id];
   return id;
 }
-const BE = { ready: null, threads: 1, broken: false, queue: Promise.resolve(), MATE: 10000 };
+const BE_LIM = (() => {
+  const nav = self.navigator || {}, hc = nav.hardwareConcurrency || 2, mem = nav.deviceMemory || 4;
+  const mobile = !!(nav.userAgentData && nav.userAgentData.mobile) || /Android|iPhone|iPad|iPod|Mobile/i.test(nav.userAgent || "")
+    || (nav.maxTouchPoints > 1 && /Mac/.test(nav.platform || ""));
+  const threads = mobile ? Math.min(4, Math.max(1, Math.floor(hc / 2))) : Math.min(8, Math.max(1, hc - 1));
+  return { mobile, threads, hash: mobile || mem <= 2 ? 16 : mem <= 4 ? 32 : 64, ms: mobile ? 1000 : 1500,
+           items: 400, rounds: 30, idle: 180000 };
+})();
+const BE = { ready: null, w: null, threads: 1, broken: false, fails: 0, queue: Promise.resolve(), MATE: 10000, mpv: 0, idleT: 0 };
 function beBoot(mt) {
   return new Promise((res, rej) => {
     let w;
     try { w = new Worker(`/engine/stockfish-19-lite${mt ? "" : "-single"}.js`); } catch (e) { return rej(e); }
-    const threads = mt ? Math.max(2, Math.min(8, (navigator.hardwareConcurrency || 4) - 1)) : 1;
+    const threads = mt ? BE_LIM.threads : 1;
     const fail = e => { clearTimeout(to); try { w.terminate(); } catch (x) {} rej(e instanceof Error ? e : new Error("the engine didn't start")); };
     const to = setTimeout(() => fail(new Error("the engine took too long to start")), 20000);
     w.onerror = fail;
@@ -348,50 +356,94 @@ function beBoot(mt) {
       const s = String(e.data);
       if (s === "uciok") {
         if (threads > 1) w.postMessage(`setoption name Threads value ${threads}`);
-        w.postMessage(`setoption name Hash value ${threads > 4 ? 64 : 32}`);
-        w.postMessage("setoption name MultiPV value 2");
+        w.postMessage(`setoption name Hash value ${BE_LIM.hash}`);
         w.postMessage("isready");
-      } else if (s === "readyok") { clearTimeout(to); w.onmessage = null; w.onerror = null; BE.threads = threads; res(w); }
+      } else if (s === "readyok") { clearTimeout(to); w.onmessage = null; w.onerror = null; BE.threads = threads; BE.mpv = 1; res(w); }
     };
     w.postMessage("uci");
   });
 }
+function beCan() { return !BE.broken && typeof Worker !== "undefined" && typeof WebAssembly !== "undefined"; }
 function beStart() {
-  if (BE.broken) return Promise.reject(new Error("no engine on this device"));
+  if (!beCan()) return Promise.reject(new Error("no engine on this device"));
   if (!BE.ready) {
-    const ok = typeof Worker !== "undefined" && typeof WebAssembly !== "undefined";
-    const mt = ok && self.crossOriginIsolated && typeof SharedArrayBuffer !== "undefined" && (navigator.hardwareConcurrency || 1) > 2;
-    BE.ready = !ok ? Promise.reject(new Error("no engine on this device"))
-      : beBoot(mt).catch(e => mt ? beBoot(false) : Promise.reject(e));
-    BE.ready.catch(() => { BE.broken = true; BE.ready = null; });
+    const mt = self.crossOriginIsolated && typeof SharedArrayBuffer !== "undefined" && BE_LIM.threads > 1;
+    BE.ready = beBoot(mt).catch(e => mt ? beBoot(false) : Promise.reject(e));
+    BE.ready.then(w => { BE.w = w; }, () => { BE.broken = true; BE.ready = null; });
   }
   return BE.ready;
 }
+function beStop() {
+  if (BE.w) { try { BE.w.terminate(); } catch (e) {} }
+  BE.w = null; BE.ready = null;
+}
 function beWarm() {
-  if (BE.ready || BE.broken || BE.warming) return;
+  if (BE.ready || !beCan() || BE.warming) return;
   BE.warming = true;
-  const go = () => beStart().catch(() => {});
+  const go = () => { BE.warming = false; beStart().then(() => beIdle(), () => {}); };
   if (self.requestIdleCallback) requestIdleCallback(go, { timeout: 1500 }); else setTimeout(go, 600);
 }
-function beLines(w, fen, nodes) {
-  return new Promise((res, rej) => {
-    const best = {};
-    const to = setTimeout(() => { w.onmessage = null; rej(new Error("the engine stopped answering")); }, 30000);
-    w.onmessage = e => {
-      const s = String(e.data);
-      if (s.startsWith("info ") && s.includes(" pv ")) {
-        const k = +((s.match(/ multipv (\d+)/) || [])[1] || 1), sc = s.match(/ score (cp|mate) (-?\d+)/);
-        if (!sc) return;
-        const n = +sc[2], cp = sc[1] === "cp" ? n : n > 0 ? BE.MATE - n : -BE.MATE - n;
-        const pv = s.split(" pv ")[1].trim().split(/\s+/);
-        best[k] = [pv[0], cp, pv];
-      } else if (s.startsWith("bestmove")) {
-        clearTimeout(to); w.onmessage = null;
-        res(Object.keys(best).sort((a, b) => a - b).map(k => best[k]).slice(0, 2));
+function beIdle() { clearTimeout(BE.idleT); BE.idleT = setTimeout(beStop, BE_LIM.idle); }
+function beJob(fn) {
+  const run = async () => {
+    clearTimeout(BE.idleT);
+    for (let k = 0; k < 2; k++) {
+      let w;
+      try { w = await beStart(); } catch (e) { return null; }
+      try { const r = await fn(w); BE.fails = 0; return r; }
+      catch (e) {
+        beStop();
+        if (++BE.fails >= 2) { BE.broken = true; return null; }
       }
-    };
-    w.postMessage(`position fen ${fen}`);
-    w.postMessage(`go nodes ${nodes}`);
+    }
+    return null;
+  };
+  const p = BE.queue.then(run, run).finally(beIdle);
+  BE.queue = p.catch(() => {});
+  return p;
+}
+function beSearch(w, cmds, onLine, ms) {
+  return new Promise((res, rej) => {
+    const done = (f, x) => { clearTimeout(to); w.onmessage = null; w.onerror = null; f(x); };
+    const to = setTimeout(() => done(rej, new Error("the engine stopped answering")), ms + 8000);
+    w.onerror = () => done(rej, new Error("the engine crashed"));
+    w.onmessage = e => { const s = String(e.data); onLine(s); if (s.startsWith("bestmove")) done(res); };
+    for (const c of cmds) w.postMessage(c);
+  });
+}
+async function beLines(w, fen, nodes, multipv = 2) {
+  const best = {}, cap = BE.threads >= 3 ? 1500000 : 250000;
+  const cmds = [];
+  if (BE.mpv !== multipv) { cmds.push(`setoption name MultiPV value ${multipv}`); BE.mpv = multipv; }
+  cmds.push(`position fen ${fen}`, `go nodes ${Math.max(1000, Math.min(cap, nodes))} movetime ${BE_LIM.ms}`);
+  await beSearch(w, cmds, s => {
+    if (s.startsWith("info ") && s.includes(" pv ")) {
+      const k = +((s.match(/ multipv (\d+)/) || [])[1] || 1), sc = s.match(/ score (cp|mate) (-?\d+)/);
+      if (sc) {
+        const n = +sc[2], cp = sc[1] === "cp" ? n : n > 0 ? BE.MATE - n : -BE.MATE - n;
+        const pv = s.split(" pv ")[1].trim().split(/\s+/).slice(0, 16);
+        best[k] = [pv[0], cp, pv];
+      }
+    }
+  }, BE_LIM.ms);
+  return Object.keys(best).sort((a, b) => a - b).map(k => best[k]).slice(0, multipv);
+}
+async function bePlay(w, fen, elo) {
+  let mv = null;
+  await beSearch(w, ["setoption name MultiPV value 1", "setoption name UCI_LimitStrength value true",
+    `setoption name UCI_Elo value ${Math.max(1320, Math.min(3190, elo))}`, `position fen ${fen}`, "go movetime 250"],
+    s => { if (s.startsWith("bestmove")) mv = s.split(/\s+/)[1]; }, 250);
+  w.postMessage("setoption name UCI_LimitStrength value false");
+  BE.mpv = 1;
+  if (!mv || mv === "(none)") throw new Error("no move");
+  return [[mv, 0, [mv]]];
+}
+function beNeed(items) {
+  if (!items.length || items.length > BE_LIM.items) return Promise.resolve(null);
+  return beJob(async w => {
+    const out = {};
+    for (const it of items) out[it.key] = it.elo ? await bePlay(w, it.fen, it.elo) : await beLines(w, it.fen, it.nodes, it.multipv || 1);
+    return out;
   });
 }
 function pgnPositions(pgn) {
@@ -405,32 +457,23 @@ function pgnPositions(pgn) {
   return out;
 }
 function beEvals(pgn, deep, cur, prog = () => {}) {
-  const run = async () => {
-    let w;
-    try { w = await beStart(); } catch (e) { return null; }
-    const ps = pgnPositions(pgn), strong = BE.threads >= 3;
+  const ps = pgnPositions(pgn), evals = [];
+  Object.assign(cur, { done: 0, total: ps.length, cps: [], local: true });
+  return beJob(async w => {
+    const strong = BE.threads >= 3;
     const nodes = deep ? (strong ? 1500000 : 500000) : (strong ? 300000 : 120000);
-    const evals = [];
-    Object.assign(cur, { done: 0, total: ps.length, cps: [], local: true });
-    try {
-      for (const p of ps) {
-        let ev = null, cp;
-        if (!p.moves().length) cp = p.inCheck() ? (p.white ? -BE.MATE : BE.MATE) : 0;
-        else { ev = await beLines(w, p.fen(), nodes); if (!ev.length) break; cp = p.white ? ev[0][1] : -ev[0][1]; }
-        evals.push(ev);
-        cur.cps.push(cp);
-        cur.done = evals.length;
-        prog(cur);
-      }
-    } catch (e) {
-      try { w.terminate(); } catch (x) {}
-      BE.ready = null;
+    for (let i = evals.length; i < ps.length; i++) {
+      const p = ps[i];
+      let ev = null, cp;
+      if (!p.moves().length) cp = p.inCheck() ? (p.white ? -BE.MATE : BE.MATE) : 0;
+      else { ev = await beLines(w, p.fen(), nodes, 2); if (!ev.length) break; cp = p.white ? ev[0][1] : -ev[0][1]; }
+      evals.push(ev);
+      cur.cps.push(cp);
+      cur.done = evals.length;
+      prog(cur);
     }
-    return evals.length ? evals : null;
-  };
-  const p = BE.queue.then(run, run);
-  BE.queue = p.catch(() => {});
-  return p;
+    return evals;
+  }).then(r => r || (evals.length ? evals : null));
 }
 async function submitEvals(user, id, deep, evals) {
   for (let f = 0; ; f++) {
