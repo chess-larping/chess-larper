@@ -102,17 +102,51 @@ def est_rating(acpl):
     return int(max(100, min(3200, 3100 * math.exp(-K_ACPL * acpl))) / 10) * 10
 
 
-PLAY_A, PLAY_B, PLAY_CAP = 5560, 2680, 30   # fitted on real games: ~540 players lose ~6.5% a move, 2000-2400 ~3.5%, super-GM blitz ~2.9%, 99% games <1%
-# A move counts at most 30% lost, so one hung queen hurts the number a lot but doesn't erase the rest of the game.
+# The rating estimate comes from the same accuracy you see (so two sides with the same accuracy get about the same
+# number), mapped onto ratings along these points: chess.com-style accuracy of real games, ~550 players around 75%,
+# club players in the 80s, 2000-2400 around 90-93%, the very best 96%+.
+ACC_TO_RATING = [(30, 100), (50, 250), (65, 450), (75, 650), (82, 950), (87, 1350), (90, 1700), (93, 2150), (96, 2650), (98, 3000), (100, 3200)]
+RATING_PRIOR, RATING_K = 800, 15   # one game is a small sample: with n moves the estimate moves n/(n+15) of the way from the prior
 
 
-def play_rating(moves, least=6):
-    """A rating estimate from how well these moves were played, nothing else (see the top of this file)."""
-    sel = [min(PLAY_CAP, m["loss"]) for m in moves if m["label"] != "book" and 10 <= m.get("wp_best", 50) <= 90]
+def acc_rating(acc):
+    if acc is None:
+        return None
+    pts = ACC_TO_RATING
+    if acc <= pts[0][0]:
+        return pts[0][1]
+    for (a0, r0), (a1, r1) in zip(pts, pts[1:]):
+        if acc <= a1:
+            return r0 + (r1 - r0) * (acc - a0) / (a1 - a0)
+    return pts[-1][1]
+
+
+def _counted(moves):
+    return [m for m in moves if m["label"] != "book" and m.get("acc") is not None and not _forced(m)]
+
+
+def play_rating(moves, least=6, prior=None):
+    """A rating estimate from how well these moves were played (their accuracy), pulled toward `prior` (default: a
+    typical player) the fewer moves there are, so one short game can't swing it by a thousand points."""
+    sel = _counted(moves)
     if len(sel) < least:
         return None
-    lost = max(0.5, sum(sel) / len(sel))
-    return int(max(100, min(3200, PLAY_A - PLAY_B * math.log(lost))) / 10) * 10
+    raw = acc_rating(accuracy([m["acc"] for m in sel]))
+    p = RATING_PRIOR if prior is None else prior
+    est = p + (raw - p) * len(sel) / (len(sel) + RATING_K)
+    return int(max(100, min(3200, est)) / 10) * 10
+
+
+def game_ratings(moves, you, least=6):
+    """Both sides' estimates in one game. They are pulled toward the level of the game itself (both sides' play, again
+    shrunk toward a typical player), not toward anyone's rating, so two equally bad sides get about the same number."""
+    sides = {c: _counted([m for m in moves if m["color"] == c]) for c in ("w", "b")}
+    allm = sides["w"] + sides["b"]
+    if not allm:
+        return {"w": None, "b": None}
+    level = acc_rating(accuracy([m["acc"] for m in allm]))
+    level = RATING_PRIOR + (level - RATING_PRIOR) * len(allm) / (len(allm) + 2 * RATING_K)
+    return {c: play_rating(sides[c], least, prior=level) for c in ("w", "b")}
 
 
 _OPENINGS = None
@@ -152,15 +186,16 @@ def refresh_ratings(r):
     if r.get("moves") and "opening" not in r["moves"][0]:
         for m, nm in zip(r["moves"], opening_names(r["moves"])):
             m["opening"] = nm
+    gr = game_ratings(r["moves"], r["you"])
     for side, col in (("you", r["you"]), ("opp", "b" if r["you"] == "w" else "w")):
         st = r["stats"].get(side)
         if not st:
             continue
         mine_ = [m for m in r["moves"] if m["color"] == col]
-        st["rating"] = play_rating(mine_)
+        st["rating"] = gr[col]
         st["accuracy"] = side_accuracy(r["moves"], col)
-        for ph, v in (st.get("phases") or {}).items():
-            v["rating"] = play_rating([m for m in mine_ if m["phase"] == ph], least=4)
+        for ph, v in (st.get("phases") or {}).items():   # a phase is a few moves: pulled toward the whole game's estimate
+            v["rating"] = play_rating([m for m in mine_ if m["phase"] == ph], least=4, prior=gr[col])
             v["accuracy"] = side_accuracy(r["moves"], col, lambda m, ph=ph: m["phase"] == ph)
     return r
 
@@ -994,7 +1029,7 @@ def area_moves(r):
     }
 
 
-REPORT_VERSION = 3   # bump when the report's rules change, so saved reports are rebuilt
+REPORT_VERSION = 4   # bump when the report's rules change, so saved reports are rebuilt
 
 
 def _reviews_stamp(user):
@@ -1051,7 +1086,12 @@ def report(user, games=None, target=None, current=None):
     n = len(you_moves)
     total_cpl = sum(m["cpl"] for _, m in you_moves)
     acpl = total_cpl / n if n else 0
-    est = play_rating([m for _, m in you_moves]) or est_rating(acpl)
+    # across games: your accuracy game by game (weighted by moves, as the report shows it), mapped to a rating. Running the
+    # per-game formula over hundreds of moves at once would let a handful of blunders drag the harmonic mean down.
+    wacc = [(len([m for m in r["moves"] if m["color"] == r["you"] and m["label"] != "book"]), r["stats"]["you"].get("accuracy"))
+            for r in rs]
+    wacc = [(k, a) for k, a in wacc if k and a is not None]
+    est = (int(acc_rating(sum(k * a for k, a in wacc) / sum(k for k, _ in wacc)) / 10) * 10 if wacc else None) or est_rating(acpl)
     normal = sorted(m["cpl"] for _, m in you_moves)
     typical = normal[len(normal) // 2] if normal else 0
 
@@ -1086,7 +1126,8 @@ def report(user, games=None, target=None, current=None):
     for ph, vals in phases.items():
         mv = sum(v[0] for v in vals)
         pa = sum(v[0] * v[1] for v in vals) / mv
-        phase_out[ph] = {"acpl": round(pa), "rating": play_rating([m for _, m in you_moves if m["phase"] == ph]), "accuracy": round(sum(v[0] * v[2] for v in vals) / mv, 1)}
+        pacc = sum(v[0] * v[2] for v in vals) / mv
+        phase_out[ph] = {"acpl": round(pa), "rating": int(acc_rating(pacc) / 10) * 10, "accuracy": round(pacc, 1)}
 
     openings = defaultdict(lambda: {"games": 0, "score": 0.0, "acc": [], "book": [], "white": 0})
     for r in rs:
